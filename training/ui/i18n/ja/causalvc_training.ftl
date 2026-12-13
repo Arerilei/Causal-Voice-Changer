@@ -148,6 +148,7 @@ update-now = アップデート
 update-open-page = リリースページを開く
 update-later = 次回確認する
 update-skip = このバージョンをスキップ
+update-history = 以前のリリースノート
 update-downloading = { $version } にアップデートしています
 update-downloading-body = 新しいリリースをダウンロードしています…
 update-restarting = インストールしています。アプリが閉じて、もう一度開きます。

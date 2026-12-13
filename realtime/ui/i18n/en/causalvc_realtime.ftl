@@ -409,6 +409,7 @@ update-now = Update
 update-open-page = Open release page
 update-later = Ask me next time
 update-skip = Skip this version
+update-history = Previous release notes
 update-downloading = Updating to { $version }
 update-downloading-body = Downloading the new release…
 update-restarting = Installing. The app will close and open again.

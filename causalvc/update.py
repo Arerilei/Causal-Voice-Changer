@@ -32,6 +32,7 @@ WORK = ROOT / ".update"  # downloads, the unpacked release, the installer's log
 FAILED = WORK / "failed.json"  # written by apply_update.py when it could not install
 TIMEOUT = 10
 NOTES_CHARS = 2000
+HISTORY = 10  # earlier releases whose notes the update window offers under the new one's
 DEFAULTS = {"check_at_launch": True, "skipped": ""}
 
 
@@ -134,17 +135,37 @@ def release_info(data: dict, suffix: str | None = None) -> dict:
             asset = {"name": a["name"], "url": a.get("browser_download_url"), "size": int(a.get("size") or 0),
                      "sha256": digest[7:] if digest.startswith("sha256:") else ""}
             break
+    return {"version": data.get("tag_name") or "", "name": data.get("name") or "", "notes": release_notes(data),
+            "url": data.get("html_url") or f"https://github.com/{REPO}/releases", "asset": asset}
+
+
+def release_notes(data: dict) -> str:
+    """One release's notes as plain text, cut to NOTES_CHARS at a line break."""
     notes = notes_text(data.get("body") or "")
     if len(notes) > NOTES_CHARS:
         notes = notes[:NOTES_CHARS].rsplit("\n", 1)[0] + "\n…"
-    return {"version": data.get("tag_name") or "", "name": data.get("name") or "", "notes": notes,
-            "url": data.get("html_url") or f"https://github.com/{REPO}/releases", "asset": asset}
+    return notes
+
+
+def history_info(releases: list, newest: str, count: int = HISTORY) -> list[dict]:
+    """The published releases older than ``newest``, newest first: version, date (YYYY-MM-DD) and notes."""
+    older = [r for r in releases if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
+             and isinstance(r.get("tag_name"), str) and parse_version(r["tag_name"]) and is_newer(newest, r["tag_name"])]
+    older.sort(key=lambda r: parse_version(r["tag_name"]), reverse=True)
+    return [{"version": r["tag_name"], "date": str(r.get("published_at") or "")[:10], "notes": release_notes(r)}
+            for r in older[:count]]
 
 
 def latest() -> dict:
     """The newest published release (drafts and pre-releases are never offered)."""
     with _get(f"{API}/repos/{REPO}/releases/latest") as r:
         return release_info(json.loads(r.read().decode("utf-8")))
+
+
+def history(newest: str) -> list[dict]:
+    """The notes of the releases before ``newest``, for the update window."""
+    with _get(f"{API}/repos/{REPO}/releases?per_page={HISTORY + 5}") as r:  # a few spare for pre-releases
+        return history_info(json.loads(r.read().decode("utf-8")), newest)
 
 
 def sha256(path: Path) -> str:
@@ -249,7 +270,7 @@ class Updater:
         self.manual = False
         self.state = {"state": "idle", "current": current_version(root), "git": is_git_checkout(root),
                       "check_at_launch": self.settings["check_at_launch"], "version": "", "name": "", "notes": "",
-                      "url": "", "progress": 0.0, "error": "", "manual": False}
+                      "history": [], "url": "", "progress": 0.0, "error": "", "manual": False}
         failed = self.work / FAILED.name
         if failed.is_file():
             try:
@@ -295,7 +316,12 @@ class Updater:
             self._set(state="error" if manual else "idle", version=rel["version"], url=rel["url"],
                       error="This release has no download for this system.")
             return
-        self._set(state="available", version=rel["version"], name=rel["name"], notes=rel["notes"], url=rel["url"])
+        try:
+            past = history(rel["version"])
+        except Exception:  # the window then shows only the new release's notes
+            past = []
+        self._set(state="available", version=rel["version"], name=rel["name"], notes=rel["notes"], history=past,
+                  url=rel["url"])
 
     def skip(self, version: str) -> None:
         self.settings["skipped"] = version

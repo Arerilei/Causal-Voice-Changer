@@ -14,15 +14,21 @@ using Microsoft.UI.Xaml.Controls;
 namespace CausalVC.Training.Ui;
 
 /// The backend's update state (see causalvc.update.Updater).
+/// `History` holds the releases before `Version`, newest first, sent with "available".
 public sealed record UpdateInfo(
     string State, string Current, bool Git, bool CheckAtLaunch, string Version, string Notes,
-    string Url, double Progress, string Error, bool Manual)
+    IReadOnlyList<PastRelease> History, string Url, double Progress, string Error, bool Manual)
 {
     public static UpdateInfo From(JsonObject json) => new(
         Text(json, "state"), Text(json, "current"), Flag(json, "git"), Flag(json, "check_at_launch"),
-        Text(json, "version"), Text(json, "notes"), Text(json, "url"),
+        Text(json, "version"), Text(json, "notes"), Releases(json), Text(json, "url"),
         json["progress"] is JsonValue p && p.TryGetValue(out double progress) ? progress : 0,
         Text(json, "error"), Flag(json, "manual"));
+
+    static List<PastRelease> Releases(JsonObject json) =>
+        json["history"] is JsonArray list
+            ? list.OfType<JsonObject>().Select(r => new PastRelease(Text(r, "version"), Text(r, "date"), Text(r, "notes"))).ToList()
+            : [];
 
     static string Text(JsonObject json, string key) =>
         json[key] is JsonValue value && value.TryGetValue(out string? text) ? text : "";
@@ -30,6 +36,9 @@ public sealed record UpdateInfo(
     static bool Flag(JsonObject json, string key) =>
         json[key] is JsonValue value && value.TryGetValue(out bool flag) && flag;
 }
+
+/// An earlier release, under Previous release notes in the update window. `Date` is YYYY-MM-DD, or empty.
+public sealed record PastRelease(string Version, string Date, string Notes);
 
 /// English text, from ../ui/i18n/en/*.ftl.
 static class UpdateText
@@ -55,6 +64,7 @@ static class UpdateText
     public const string OpenPage = "Open release page";
     public const string Later = "Ask me next time";
     public const string Skip = "Skip this version";
+    public const string History = "Previous release notes";
     public static string Downloading(string version) => $"Updating to {version}";
     public const string DownloadingBody = "Downloading the new release…";
     public const string Restarting = "Installing. The app will close and open again.";
@@ -214,8 +224,13 @@ public sealed class Updates
             content.Children.Add(new ScrollViewer
             {
                 MaxHeight = 240,
-                Content = new TextBlock { Text = info.Notes, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
+                Content = new TextBlock
+                {
+                    Text = info.Notes, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Padding = ClearOfScrollbar,
+                },
             });
+        if (info.History.Count > 0)
+            content.Children.Add(History(info.History));
         _dialog = new ContentDialog
         {
             XamlRoot = root,
@@ -243,6 +258,31 @@ public sealed class Updates
                 _send("later_update", null);
                 break;
         }
+    }
+
+    /// Room on the right of a scrolled text, so the scrollbar does not cover its line ends.
+    static readonly Thickness ClearOfScrollbar = new(0, 0, 16, 0);
+
+    /// Previous release notes: closed at first, then the earlier releases' notes, newest first.
+    static Expander History(IReadOnlyList<PastRelease> history)
+    {
+        var releases = new StackPanel { Spacing = 16, Padding = ClearOfScrollbar };
+        foreach (var release in history)
+        {
+            var entry = new StackPanel { Spacing = 4 };
+            entry.Children.Add(Build.Text(release.Date.Length > 0 ? $"{release.Version} · {release.Date}" : release.Version,
+                "BodyStrongTextBlockStyle"));
+            if (release.Notes.Length > 0)
+                entry.Children.Add(new TextBlock { Text = release.Notes, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+            releases.Children.Add(entry);
+        }
+        return new Expander
+        {
+            Header = UpdateText.History,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = new ScrollViewer { MaxHeight = 240, Content = releases },
+        };
     }
 
     void ShowProgress(UpdateInfo info)
