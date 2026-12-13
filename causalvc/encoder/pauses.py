@@ -23,7 +23,7 @@ SR = 16000
 FRAME = 160  # 10 ms at 16 kHz: the 100 Hz encoder's step
 MARGIN = 240  # samples kept before the detected onset (15 ms): a breathy start can begin under the threshold
 FADE = 160  # 10 ms crossfades at the edges of a replaced stretch
-FIRST = 18  # steps after the onset that weigh more: the first 150 ms (+ the 3-step lookahead)
+FIRST = 15  # frames of the word that weigh more: its first 150 ms
 VARIANTS = ("zeros after pause", "zeros, whole history", "rnnoise", "quiet noise", "gated", "empty history", "original")
 CHANCE = (0.15, 0.20, 0.20, 0.15, 0.10, 0.10, 0.10)  # also tried: the app's start then an RNNoise-cleaned word as its
 # own case (ADR 0012, t2); it read slightly better on features but was no better on real takes
@@ -107,11 +107,11 @@ def coloured_noise(n: int, device, power: float) -> torch.Tensor:
     return x / x.pow(2).mean().sqrt().clamp_min(1e-12)
 
 
-def dark(x: torch.Tensor, rng=random) -> torch.Tensor:
-    """A close, dark microphone: +3..+8 dB under 300 Hz, -2..-8 dB above 2 kHz (smooth)."""
+def dark(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """A close, dark microphone: +lo dB under 300 Hz, hi dB above 2 kHz (smooth). Applied to whole natural crops
+    before anything is spliced in, so its ringing (it filters the crop as a loop) never reaches a replaced pause."""
     n = x.shape[-1]
     f = torch.fft.rfftfreq(n, 1 / SR, device=x.device)
-    lo, hi = rng.uniform(3, 8), -rng.uniform(2, 8)
     g = lo * torch.sigmoid((300 - f) / 60) + hi * torch.sigmoid((f - 2000) / 300)
     return torch.fft.irfft(torch.fft.rfft(x) * 10 ** (g / 20), n)
 
@@ -135,10 +135,15 @@ def pause_student(wav: torch.Tensor, rn: torch.Tensor, onset: torch.Tensor, paus
         kind[i] = v
         end = max(0, o - MARGIN)
         name = VARIANTS[v]
+        src, src_rn = wav[i], rn[i]
+        if rng.random() < 0.3:  # a dark microphone (on 30 %), before any splicing
+            lo, hi = rng.uniform(3, 8), -rng.uniform(2, 8)
+            src, src_rn = dark(src, lo, hi), dark(src_rn, lo, hi)
+        out[i] = src
         if name == "rnnoise":
-            out[i] = rn[i]
+            out[i] = src_rn
             r0[i], r1[i] = int(pause[i]), end
-        elif name == "empty history":
+        elif name == "empty history":  # a stream that starts just before the word (eager reset)
             s = max(0, o - MARGIN - FRAME * rng.randint(0, 3))
             s -= s % FRAME
             out[i, :s] = 0
@@ -151,18 +156,24 @@ def pause_student(wav: torch.Tensor, rn: torch.Tensor, onset: torch.Tensor, paus
             elif name == "quiet noise":
                 fill = coloured_noise(n, dev, rng.choice((1.0, 2.0))) * 10 ** (rng.uniform(-90, -60) / 20)
             else:  # gated: the pause itself, 40-70 dB down
-                fill = wav[i] * 10 ** (-rng.uniform(40, 70) / 20)
-            out[i] = wav[i] * (1 - m) + fill * m
+                fill = src * 10 ** (-rng.uniform(40, 70) / 20)
+            out[i] = src * (1 - m) + fill * m
             r0[i], r1[i] = a, end
-        if rng.random() < 0.3:
-            out[i] = dark(out[i], rng)
     return out, start, r0, r1, kind
 
 
-def pause_weights(t: int, onset: torch.Tensor, r0: torch.Tensor, r1: torch.Tensor, kind: torch.Tensor, device):
-    """Per-frame loss weights [B, T] against the frozen encoder on the natural crop (w_nat) and on the student's own
-    input (w_self), and w_word marking the first 150 ms of each replaced-pause word (for logging). Crops without a
-    pause (kind -1) learn everything from the natural target, as before."""
+def pause_weights(t: int, onset: torch.Tensor, r0: torch.Tensor, r1: torch.Tensor, kind: torch.Tensor, device,
+                  ahead: int = 3):
+    """Per-step loss weights [B, T] against the frozen encoder on the natural crop (w_nat) and on the student's own
+    input (w_self), and w_word marking the first 150 ms of each replaced-pause word (for logging). Step s is content
+    frame s - `ahead` (the encoder's lookahead) and has heard audio up to frame s. Crops without a pause (kind -1)
+    learn everything from the natural target, as before.
+
+    - the word, from its first frame on: the natural target (its first 150 ms x3)
+    - the steps that have heard the replaced stretch, up to its last frame: the frozen encoder on the same input
+      (silence stays silence)
+    - the steps that heard only audio before the pause: the natural target (it is the same input)
+    - the few steps in between (the onset's margin): nothing"""
     b = onset.shape[0]
     w_nat = torch.zeros(b, t, device=device)
     w_self = torch.zeros(b, t, device=device)
@@ -172,13 +183,13 @@ def pause_weights(t: int, onset: torch.Tensor, r0: torch.Tensor, r1: torch.Tenso
         if k < 0 or VARIANTS[k] == "original":
             w_nat[i] = 1.0
             continue
-        f_on = int(onset[i]) // FRAME
-        w_nat[i, f_on:] = 1.0
-        w_nat[i, f_on : f_on + FIRST] = 3.0
-        w_word[i, f_on : f_on + FIRST] = 1.0
+        f = int(onset[i]) // FRAME + ahead
+        w_nat[i, f:] = 1.0
+        w_nat[i, f : f + FIRST] = 3.0
+        w_word[i, f : f + FIRST] = 1.0
         if VARIANTS[k] == "empty history":
             continue
-        a, e = int(r0[i]) // FRAME, int(r1[i]) // FRAME
+        a, e = int(r0[i]) // FRAME, int(r1[i]) // FRAME + ahead
         if e > a:
             w_self[i, a:e] = 1.0
         if VARIANTS[k] == "rnnoise":
@@ -253,10 +264,10 @@ def eval_set(files: list[str], count: int = 60, seconds: float = 3.0, seed: int 
 
 @torch.no_grad()
 def pause_eval(model, frozen, crops: list[dict], device, window: int = 50) -> dict:
-    """Cosine to the frozen encoder on the natural crop over the first 300 ms after the onset (+ lookahead), with the
-    pause before it replaced as the app would: digital zeros over the whole history, RNNoise, RNNoise after zeros (the
-    app's start), quiet noise at -75 dBFS,
-    an empty history; and the natural crop itself."""
+    """Cosine to the frozen encoder on the natural crop over the word's first 300 ms, with the pause before it
+    replaced as the app would: digital zeros over the whole history, RNNoise, RNNoise after zeros (the app's start; a
+    proxy: RNNoise ran over the natural pause, so its state at the onset is not what it would be after zeros), quiet
+    noise at -75 dBFS, an empty history (a stream started just before the word); and the natural crop itself."""
     model.eval()
     res = {k: [] for k in ("natural", "zeros, whole history", "rnnoise", "rnnoise after zeros", "quiet noise",
                            "empty history")}
@@ -264,8 +275,8 @@ def pause_eval(model, frozen, crops: list[dict], device, window: int = 50) -> di
     for c in crops:
         wav = torch.from_numpy(c["wav"]).to(device)[None]
         o = c["onset"]
-        f_on, end = o // FRAME, max(0, o - MARGIN)
-        target = frozen(wav, window=window)[:, f_on : f_on + 33].float()
+        f_on, end = o // FRAME + model.lookahead, max(0, o - MARGIN)  # the step that reads the onset's frame
+        target = frozen(wav, window=window)[:, f_on : f_on + 30].float()
         n = wav.shape[-1]
         m = _ramp(n, 0, end, device)
         noise = torch.fft.irfft(torch.fft.rfft(torch.randn(n, generator=g).to(device))
@@ -280,7 +291,7 @@ def pause_eval(model, frozen, crops: list[dict], device, window: int = 50) -> di
                "quiet noise": (wav * (1 - m) + noise * m, None),
                "empty history": (empty, torch.tensor([s // FRAME], device=device))}
         for k, (x, st) in ins.items():
-            p = model(x, window=window, start=st)[:, f_on : f_on + 33].float()
+            p = model(x, window=window, start=st)[:, f_on : f_on + 30].float()
             res[k].append(F.cosine_similarity(p, target, dim=-1).mean().item())
     model.train()
     return {k: float(np.mean(v)) for k, v in res.items()}

@@ -46,12 +46,13 @@ class Block(nn.Module):
         self.ff = nn.Sequential(nn.Linear(dim, ffn), nn.GELU(), nn.Linear(ffn, dim))
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: torch.Tensor, pos: torch.Tensor, keep: torch.Tensor | None = None) -> torch.Tensor:
         b, t, c = x.shape
         q, k, v = self.qkv(self.n1(x)).view(b, t, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
         a = F.scaled_dot_product_attention(rotary(q, pos), rotary(k, pos), v, attn_mask=mask)
         x = x + self.drop(self.proj(a.transpose(1, 2).reshape(b, t, c)))
-        h = F.pad(self.n2(x).transpose(1, 2), (self.kernel - 1, 0))
+        h = self.n2(x) if keep is None else self.n2(x) * keep[..., None]  # keep: [B, T], 0 before a stream's start
+        h = F.pad(h.transpose(1, 2), (self.kernel - 1, 0))
         x = x + self.drop(self.conv_out(F.gelu(self.conv(h).transpose(1, 2))))
         return x + self.drop(self.ff(self.n3(x)))
 
@@ -82,35 +83,44 @@ class StreamingEncoder(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.head = nn.Linear(dim, out_dim)
 
-    def frontend(self, wav: torch.Tensor) -> torch.Tensor:
-        """(B, N) -> (B, N // hop, dim); frame t sees samples < hop * (t + 1)."""
+    def frontend(self, wav: torch.Tensor, start: torch.Tensor | None = None) -> torch.Tensor:
+        """(B, N) -> (B, N // hop, dim); frame t sees samples < hop * (t + 1). `start` [B] (frames): the convolutions
+        see zeros before it, as at the start of a stream (the audio before it should be zeros too)."""
         with torch.autocast(wav.device.type, enabled=False):
             m = self.mel(F.pad(wav.float(), (240, 0)))
             m = torch.log(m.clamp_min(1e-5))
         if self.hop == 320:
             m = m[..., : 2 * (m.shape[-1] // 2)]
-            h = F.gelu(self.conv1(F.pad(m, (2, 0))))
-            h = F.gelu(self.conv2(F.pad(h, (2, 0))))
-        else:
-            h = F.gelu(self.conv1(F.pad(m, (2, 0))))
-            h = F.gelu(self.conv2(F.pad(h, (3, 0))))
+        keep = None
+        if start is not None:  # mel frames (10 ms) from the start on
+            keep = (torch.arange(m.shape[-1], device=m.device)[None] >= start[:, None] * (self.hop // 160)).to(m.dtype)[:, None]
+            m = m * keep
+        h = F.gelu(self.conv1(F.pad(m, (2, 0))))
+        if keep is not None:
+            h = h * keep.to(h.dtype)
+        h = F.gelu(self.conv2(F.pad(h, (2 if self.hop == 320 else 3, 0))))
         return h.transpose(1, 2)
 
     def forward(self, wav: torch.Tensor, window: int | None = None, start: torch.Tensor | None = None) -> torch.Tensor:
         """(B, N) -> (B, T, out_dim). Output step t is content frame t - lookahead.
 
         Training only: `window` attends fewer frames back than the trained window (the runtime's look-back);
-        `start` [B] (frames) hides everything before it from attention, as if each stream began there."""
-        x = self.frontend(wav)
+        `start` [B] (frames) makes each stream begin there: from it on, the output is what the stream started at that
+        frame would give (attention and every convolution see nothing before it); before it, the output is unused."""
+        if start is not None:
+            start = start.to(wav.device)
+        x = self.frontend(wav, start)
         t = x.shape[1]
         pos = torch.arange(t, device=x.device)
         rel = pos[:, None] - pos[None, :]
         mask = (rel >= 0) & (rel <= (self.window if window is None else min(int(window), self.window)))
+        keep = None
         if start is not None:
+            keep = (pos[None] >= start[:, None]).to(x.dtype)
             mask = (mask[None, None] & (pos[None, None, None, :] >= start[:, None, None, None])) | (rel == 0)  # a frame
-            # before `start` still sees itself (an all-hidden row would be NaN); those frames carry no loss
+            # before `start` still sees itself (an all-hidden row would be NaN)
         for blk in self.blocks:
-            x = blk(x, mask, pos)
+            x = blk(x, mask, pos, keep)
         return self.head(self.norm(x))
 
     @torch.no_grad()

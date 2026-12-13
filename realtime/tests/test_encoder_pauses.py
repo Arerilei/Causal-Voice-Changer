@@ -47,26 +47,46 @@ class EncoderPathTest(unittest.TestCase):
         self.assertTrue(torch.allclose(full[:, :11], short[:, :11], atol=1e-5))  # nothing older than 10 frames yet
         self.assertFalse(torch.allclose(full[:, 30:], short[:, 30:], atol=1e-3))
 
-    def test_start_hides_what_came_before(self):
+    def test_start_is_a_fresh_stream(self):
+        """From `start` on, the output is the encoder run on the audio from there (as a reset stream hears it)."""
         m = small_encoder()
-        x = 0.1 * torch.randn(1, 16000)
-        y = x.clone()
-        y[:, :1600] = 0.1 * torch.randn(1, 1600)  # different audio in the first 0.1 s
-        start = torch.tensor([30])  # attention starts well after it, past the convolutions' reach
+        s = 30
+        x = 0.1 * torch.randn(2, 16000)
+        x[:, : s * FRAME] = 0  # what pause_student does before an empty history
         with torch.no_grad():
-            a, b = m(x, start=start), m(y, start=start)
-        self.assertTrue(torch.allclose(a[:, 40:], b[:, 40:], atol=1e-5))
-        self.assertTrue(torch.isfinite(a).all())
+            masked = m(x, start=torch.tensor([s, s]))
+            fresh = m(x[:, s * FRAME :])
+        self.assertTrue(torch.isfinite(masked).all())
+        self.assertTrue(torch.allclose(masked[:, s:], fresh, atol=1e-4), float((masked[:, s:] - fresh).abs().max()))
+
+    def test_start_per_crop(self):
+        m = small_encoder()
+        x = 0.1 * torch.randn(2, 16000)
+        x[0, : 20 * FRAME] = 0
+        with torch.no_grad():
+            both = m(x, start=torch.tensor([20, 0]))
+            self.assertTrue(torch.allclose(both[1], m(x[1:])[0], atol=1e-5))  # start 0: the ordinary forward
+            self.assertTrue(torch.allclose(both[0, 20:], m(x[:1, 20 * FRAME :])[0], atol=1e-4))
 
 
 class PauseStudentTest(unittest.TestCase):
-    def run_variant(self, name):
+    def run_variant(self, name, dark=False):
         wav, onset, pause = crops()
         rn = 0.5 * wav
         rng = random.Random(0)
         rng.choices = lambda pop, weights: [pz.VARIANTS.index(name)]  # noqa: ARG005
-        rng.random = lambda: 0.99  # no dark tilt
+        rng.random = lambda: 0.0 if dark else 0.99  # the dark-microphone coin
         return wav, onset, pause, pz.pause_student(wav, rn, onset, pause, rng)
+
+    def test_dark_microphone_leaves_replaced_pauses_silent(self):
+        for name in ("zeros after pause", "zeros, whole history"):
+            wav, onset, pause, (out, start, r0, r1, kind) = self.run_variant(name, dark=True)
+            a = 0 if name == "zeros, whole history" else 3200 + pz.FADE
+            self.assertEqual(float(out[:, a : 8000 - pz.MARGIN - pz.FADE].abs().max()), 0.0, name)
+            self.assertFalse(torch.allclose(out[:, 8000:], wav[:, 8000:]))  # the word itself is tilted
+        wav, onset, pause, (out, start, r0, r1, kind) = self.run_variant("empty history", dark=True)
+        s = int(start[0]) * FRAME
+        self.assertEqual(float(out[:, :s].abs().max()), 0.0)
 
     def test_zeros_after_pause(self):
         wav, onset, pause, (out, start, r0, r1, kind) = self.run_variant("zeros after pause")
@@ -91,14 +111,20 @@ class PauseStudentTest(unittest.TestCase):
     def test_weights(self):
         wav, onset, pause, (out, start, r0, r1, kind) = self.run_variant("zeros after pause")
         kind[1] = -1  # an ordinary crop
-        w_nat, w_self, w_word = pz.pause_weights(150, onset, r0, r1, kind, "cpu")
-        f_on = 8000 // FRAME
+        ahead = 3
+        w_nat, w_self, w_word = pz.pause_weights(150, onset, r0, r1, kind, "cpu", ahead=ahead)
+        word = 8000 // FRAME + ahead  # the first step that reads the word's first frame
         self.assertTrue(torch.equal(w_nat[1], torch.ones(150)))
         self.assertEqual(float(w_self[1].sum()), 0.0)
-        self.assertEqual(float(w_nat[0, f_on]), 3.0)  # the word's first 150 ms weigh more
-        self.assertEqual(float(w_nat[0, f_on + pz.FIRST]), 1.0)
-        self.assertEqual(float(w_nat[0, 3200 // FRAME : f_on].sum()), 0.0)  # replaced frames: not the natural target
-        self.assertTrue(bool((w_self[0, 3200 // FRAME : (8000 - pz.MARGIN) // FRAME] == 1).all()))
+        self.assertEqual(float(w_nat[0, word - 1]), 0.0)  # still the pause's last frames: not the natural target
+        self.assertEqual(float(w_nat[0, word]), 3.0)  # the word's first 150 ms weigh more
+        self.assertEqual(float(w_nat[0, word + pz.FIRST]), 1.0)
+        self.assertEqual(float(w_nat[0, 3200 // FRAME : word].sum()), 0.0)
+        self.assertTrue(bool((w_nat[0, : 3200 // FRAME] == 1).all()))  # heard only the audio before the pause
+        replaced = w_self[0].nonzero()[:, 0]
+        self.assertEqual(int(replaced[0]), 3200 // FRAME)  # from the first step that hears the replaced stretch
+        self.assertEqual(int(replaced[-1]), (8000 - pz.MARGIN) // FRAME + ahead - 1)  # to the one that reads its end
+        self.assertTrue(bool((w_nat[0] * w_self[0] == 0).all()))
         self.assertEqual(float(w_word[0].sum()), pz.FIRST)
 
 

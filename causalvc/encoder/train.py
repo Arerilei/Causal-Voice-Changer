@@ -177,7 +177,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=5)
     ap.add_argument("--eval-every", type=int, default=2500)
     ap.add_argument("--augment", action="store_true", help="degrade the student's input like a real microphone")
-    ap.add_argument("--pitch-aug", action="store_true", help="pitch-shift 25% of crops (-7 to +12 semitones) from native rate")
+    ap.add_argument("--pitch-aug", action="store_true", help="pitch-shift 25%% of crops (-7 to +12 semitones) from native rate")
     ap.add_argument("--teacher", help="path to ContentVec teacher folder")
     ap.add_argument("--init", help="encoder.pt to start from (weights only)")
     ap.add_argument("--self-teacher", action="store_true", help="with --init: the target is a frozen copy of that encoder "
@@ -284,14 +284,18 @@ def main() -> None:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred = model(inp16, window=win, start=first)
             if args.pauses > 0:
-                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                    own = frozen(inp16, window=win, start=first).float()
-                w_nat, w_self, w_word = pz.pause_weights(pred.shape[1], onset, r0, r1, kind, dev)
+                w_nat, w_self, w_word = pz.pause_weights(pred.shape[1], onset, r0, r1, kind, dev, ahead=args.lookahead)
                 l_nat, c_nat = pz.frame_loss(pred, target)
-                l_self, _ = pz.frame_loss(pred, own)
                 n = l_nat.shape[1]
                 w_nat, w_self, w_word = w_nat[:, :n], w_self[:, :n], w_word[:, :n]
-                loss = (l_nat * w_nat + l_self * w_self).sum() / (w_nat + w_self).sum().clamp_min(1e-6)
+                rows = (w_self.sum(1) > 0).nonzero()[:, 0]  # crops whose replaced pause learns from its own input
+                total = (l_nat * w_nat).sum()
+                if len(rows):
+                    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                        own = frozen(inp16[rows], window=win, start=None if first is None else first[rows]).float()
+                    l_self, _ = pz.frame_loss(pred[rows], own)
+                    total = total + (l_self * w_self[rows]).sum()
+                loss = total / (w_nat + w_self).sum().clamp_min(1e-6)
                 cos = pz.mean_by(c_nat, (w_nat > 0).float())
                 word_cos = pz.mean_by(c_nat, w_word)
             else:
