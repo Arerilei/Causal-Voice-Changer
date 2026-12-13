@@ -86,8 +86,8 @@ _P_SPAN = 4000  # samples compared per lag: 3 periods + 5 % at 50 Hz
 # Octave guard (ADR 0005). The pitch tracker picks its strongest pitch frame by frame; for a moment of period doubling
 # the half-pitch can come out on top while the voice's own pitch is still strongly there, and the output would drop an
 # octave. On a sudden drop, the tracker stays on a pitch near the last one when that is still strongly present in the
-# tracker's salience, OR when a ~1-octave drop shows clear period-doubling in the input spectrum (odd multiples 1f, 3f,
-# 5f depressed below the even multiples 2f, 4f, 6f — catching subharmonic creak even when the tracker suppresses salience
+# tracker's salience, OR when a ~1-octave drop shows clear period-doubling in the input spectrum (odd multiples 1f and
+# 3f depressed below the even multiples 2f and 4f — catching subharmonic creak even when the tracker suppresses salience
 # at 2f). CAUSALVC_OCTAVE_GUARD=0 turns it off.
 GUARD_DROP_ST = 7.5  # a one-frame fall larger than this (semitones) is checked (salience path)
 GUARD_BINS = 15  # +-3 semitones (20-cent bins) around the last pitch
@@ -95,8 +95,8 @@ GUARD_SHARE = 0.35  # stay there when its salience is at least this share of the
 GUARD_MAX = int(os.environ.get("CAUSALVC_OCTAVE_GUARD_MAX", "30"))  # consecutive guarded frames before it lets go
 GUARD_OCT_MIN_ST = 9.5  # spectral subharmonic check only applies to ~1-octave drops (9.5..14.5 st)
 GUARD_OCT_MAX_ST = 14.5
-GUARD_SUB_DB = -6.0  # H1 vs H2 and H3 vs avg(H2, H4) must both be at least this far below the even harmonics (dB)
-GUARD_SUB5_DB = -2.0  # H5 vs avg(H4, H6) must also be depressed (prevents HPF / narrow-F1 false locks)
+GUARD_SUB1_DB = -8.0  # H1 must be at least this far below H2 (dB)
+GUARD_SUB3_DB = -4.0  # H3 must be at least this far below avg(H2, H4) (dB; avoids HPF / narrow-F1 false locks)
 _OG_NWIN = 960  # 60 ms at 16 kHz (fits inside the 1120 + 160*m window with no padding for base_delay <= 4)
 _OG_NFFT = 2048  # 7.8125 Hz bin spacing
 _OG_DF = 16000.0 / _OG_NFFT
@@ -129,25 +129,24 @@ def _subharm_spectra(wav16: torch.Tensor, m: int, base_delay: int) -> torch.Tens
 
 
 def _is_subharmonic_frames(spec: torch.Tensor, f0: torch.Tensor) -> torch.Tensor:
-    """spec [m, F], f0 [m] (Hz) -> bool [m]: True when odd multiples 1f, 3f, 5f are depressed below even 2f, 4f, 6f,
+    """spec [m, F], f0 [m] (Hz) -> bool [m]: True when odd multiples 1f and 3f are depressed below even 2f and 4f,
     indicating mild period-doubling where the true fundamental is 2*f0 rather than a real note at f0."""
     _, _, bin_offs = _og_buffers(spec.device)
     f_bins = spec.shape[1]
     f0f = f0.float().clamp_min(1.0)
     hs = []
-    for k in range(1, 7):
+    for k in range(1, 5):
         c = (k * f0f / _OG_DF).round()
         bins = (c[:, None] + bin_offs[None]).clamp(0, f_bins - 1)
         freq_err = (bins * _OG_DF - k * f0f[:, None]).abs()
         ok = freq_err <= torch.maximum(0.30 * f0f[:, None], torch.full_like(f0f[:, None], _OG_DF * 1.01))
         vals = torch.where(ok, spec.gather(1, bins.long()), torch.zeros_like(bins))
         hs.append(vals.max(dim=1).values)
-    H_db = 10.0 * torch.log10(torch.stack(hs, dim=1) + 1e-12)  # [m, 6]: H1..H6
+    H_db = 10.0 * torch.log10(torch.stack(hs, dim=1) + 1e-12)  # [m, 4]: H1..H4
     d1 = H_db[:, 0] - H_db[:, 1]
     d3 = H_db[:, 2] - 0.5 * (H_db[:, 1] + H_db[:, 3])
-    d5 = H_db[:, 4] - 0.5 * (H_db[:, 3] + H_db[:, 5])
-    in_band = (f0f >= 50.0) & (6.0 * f0f < 7800.0)
-    return in_band & (d1 < GUARD_SUB_DB) & (d3 < GUARD_SUB_DB) & (d5 < GUARD_SUB5_DB)
+    in_band = (f0f >= 50.0) & (4.0 * f0f < 7800.0)
+    return in_band & (d1 < GUARD_SUB1_DB) & (d3 < GUARD_SUB3_DB)
 
 # "s" filter (ADR 0009). The tighter 6 -> 24 kHz filter the app gives v4.5 voices (decoder.filters) stops a high voice's
 # lowest harmonics mirroring into 5.2-6 kHz, but it also takes the "s" there, and no single filter keeps one and stops
@@ -547,8 +546,8 @@ class FastStreamingVC:
     def _octave_guard(self, p, sal: torch.Tensor, spec: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """p.decode_with_voicing with the octave guard: sal [1, m, bins] -> (F0 [1, m], voicing [1, m]). Fixed shapes
         and no host reads (recordable). Voicing comes from the frame's strongest salience, as without the guard.
-        When ``spec`` [m, _OG_NFFT//2+1] is given, ~1-octave drops whose spectrum shows depressed odd harmonics (1f, 3f,
-        5f vs 2f, 4f, 6f) are lifted to 2*f_max even if the tracker suppressed salience at 2*f_max."""
+        When ``spec`` [m, _OG_NFFT//2+1] is given, ~1-octave drops whose spectrum shows depressed odd harmonics (1f and
+        3f vs 2f and 4f) are lifted to 2*f_max even if the tracker suppressed salience at 2*f_max."""
         from causalvc.pitch import voicing_from_peak
 
         bins = sal.shape[-1]

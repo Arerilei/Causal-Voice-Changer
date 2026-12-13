@@ -95,11 +95,13 @@ class OctaveGuardTest(unittest.TestCase):
 
     def test_spectral_subharmonic_lifts_even_when_high_salience_is_gone(self):
         # Tracker drops an octave (HIGH -> LOW) and puts zero salience on HIGH, but the spectrum has
-        # period-doubling (odd multiples 1f, 3f, 5f depressed below even 2f, 4f, 6f).
+        # period-doubling (odd multiples 1f and 3f depressed below even 2f and 4f), including when an F1
+        # formant sits on 5f (d5 > 0).
         f_hi, f_lo = hz(HIGH), hz(LOW)
         f_lo_glide = hz(LOW - 2)
         subharm = {1: -12.0, 2: 0.0, 3: -13.0, 4: -10.0, 5: -20.0, 6: -20.0}
-        spec = synth_spec([(f_hi, {1: 0.0, 2: -4.0}), (f_lo, subharm), (f_lo_glide, subharm)])
+        subharm_f1_on_h5 = {1: -13.0, 2: 0.0, 3: -9.6, 4: -10.0, 5: -10.0, 6: -13.0}  # d1=-13, d3=-4.6, d5=+1.5
+        spec = synth_spec([(f_hi, {1: 0.0, 2: -4.0}), (f_lo, subharm_f1_on_h5), (f_lo_glide, subharm)])
         f0, _, _ = guard([{HIGH: 0.8}, {LOW: 0.7}, {LOW - 2: 0.7}], spec=spec)
         self.assertAlmostEqual(float(f0[1]), 2.0 * f_lo, delta=f_hi * 0.01)
         self.assertAlmostEqual(float(f0[2]), 2.0 * f_lo_glide, delta=f_hi * 0.01)
