@@ -21,6 +21,7 @@ import torch.nn.functional as F
 import torchaudio
 
 from causalvc.augment import add_noise, degrade, low_background
+from causalvc.encoder import pauses as pz
 from causalvc.encoder.model import HOP, SR, StreamingEncoder
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -184,6 +185,13 @@ def main() -> None:
                     "were trained on) stays the same and only how it hears poor audio changes")
     ap.add_argument("--severe", type=float, default=0.0, help="with --augment: this share of the degraded crops gets heavier "
                     "damage (other voices, knocks, noise 3-20 dB under, echo -10..0 dB, hum)")
+    ap.add_argument("--anchor", help="with --self-teacher: the frozen teacher's weights, if not --init's (e.g. start from a "
+                    "fine-tuned encoder but keep the one voices were built on as the target, so drift does not stack)")
+    ap.add_argument("--pauses", type=float, default=0.0, help="with --self-teacher: this share of crops has a pause -> word "
+                    "onset whose pause is swapped for one the app produces (zeros, RNNoise, a gate, quiet noise, an empty "
+                    "history); the word must read as after the natural pause (ADR 0012)")
+    ap.add_argument("--sample-window", action="store_true", help="train each batch with a sampled attention look-back "
+                    "(0.5 s half the time, as the app runs; 1.8 s a quarter; in between the rest), the target at the same")
     ap.add_argument("--resume", action="store_true", help="continue from the last saved weights (optimizer state is rebuilt)")
     args = ap.parse_args()
 
@@ -202,8 +210,12 @@ def main() -> None:
     valid = sorted(str(p) for p in Path(args.valid).rglob("*.wav"))
     random.Random(0).shuffle(valid)
     valid = valid[:200]
+    assert not (args.pauses or args.sample_window or args.anchor) or args.self_teacher, "these need --self-teacher"
+    data = Crops(files, args.seconds, pitch_aug=args.pitch_aug)
+    if args.pauses > 0:
+        data = pz.PauseMix(data, args.pauses)
     loader = torch.utils.data.DataLoader(
-        Crops(files, args.seconds, pitch_aug=args.pitch_aug), batch_size=args.batch, shuffle=True, drop_last=True,
+        data, batch_size=args.batch, shuffle=True, drop_last=True,
         num_workers=args.workers, persistent_workers=True, worker_init_fn=_worker_init,
     )
     dev = args.device
@@ -237,15 +249,21 @@ def main() -> None:
     if args.self_teacher:
         assert args.init, "--self-teacher needs --init: the frozen copy of it is the teacher"
         frozen = StreamingEncoder(**cfg).to(dev).eval().requires_grad_(False)
-        frozen.load_state_dict(torch.load(args.init, map_location=dev)["model"])
+        frozen.load_state_dict(torch.load(args.anchor or args.init, map_location=dev)["model"])
+    pause_valid = []
+    if args.pauses > 0:
+        pause_valid = pz.eval_set(sorted(str(p) for p in Path(args.valid).rglob("*.wav")), count=60)
+        print(f"{len(pause_valid)} pause -> word crops for evaluation", flush=True)
     start = step
     while step < args.steps:
-        for wav in loader:
+        for batch in loader:
+            wav, rn, onset, pause = batch if args.pauses > 0 else (batch, None, None, None)
             wav16 = wav.to(dev, non_blocking=True)
             wav16 = wav16[:, : HOP * (wav16.shape[1] // HOP)]
+            win = pz.sample_window() if args.sample_window else None
             if frozen is not None:
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                    target = frozen(wav16).float()  # the frozen copy's own steps: no shift against the student's
+                    target = frozen(wav16, window=win).float()  # the frozen copy's own steps: no shift against the student's
             else:
                 target = teacher_features(teacher, wav16, hop=args.hop)
             gain = torch.empty(wav16.shape[0], 1, device=dev).uniform_(-12, 3)
@@ -256,9 +274,28 @@ def main() -> None:
                     deg = torch.where(torch.rand(wav16.shape[0], 1, device=dev) < args.severe, severe(wav16), deg)
                 keep_clean = (torch.rand(wav16.shape[0], 1, device=dev) < 0.35).float()
                 inp16 = keep_clean * wav16 + (1.0 - keep_clean) * deg
+            first = None
+            if args.pauses > 0:
+                rn16 = rn.to(dev, non_blocking=True)[:, : wav16.shape[1]]
+                ps, first, r0, r1, kind = pz.pause_student(wav16, rn16, onset, pause)
+                inp16 = torch.where((onset >= 0).to(dev)[:, None], ps, inp16)  # pause crops: no other damage
+                first = first if bool((first > 0).any()) else None
+            inp16 = inp16 * 10 ** (gain / 20)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                pred = model(inp16 * 10 ** (gain / 20))
-            loss, cos = distill_loss(pred, target, 0 if frozen is not None else args.lookahead)
+                pred = model(inp16, window=win, start=first)
+            if args.pauses > 0:
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    own = frozen(inp16, window=win, start=first).float()
+                w_nat, w_self, w_word = pz.pause_weights(pred.shape[1], onset, r0, r1, kind, dev)
+                l_nat, c_nat = pz.frame_loss(pred, target)
+                l_self, _ = pz.frame_loss(pred, own)
+                n = l_nat.shape[1]
+                w_nat, w_self, w_word = w_nat[:, :n], w_self[:, :n], w_word[:, :n]
+                loss = (l_nat * w_nat + l_self * w_self).sum() / (w_nat + w_self).sum().clamp_min(1e-6)
+                cos = pz.mean_by(c_nat, (w_nat > 0).float())
+                word_cos = pz.mean_by(c_nat, w_word)
+            else:
+                loss, cos = distill_loss(pred, target, 0 if frozen is not None else args.lookahead)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -267,13 +304,21 @@ def main() -> None:
             step += 1
             if step % 250 == 0:
                 print(f"step {step} loss {loss.item():.4f} cos {cos.item():.4f} "
-                      f"{(step - start) / (time.time() - t0):.1f} it/s", flush=True)
+                      + (f"word {word_cos.item():.4f} " if args.pauses > 0 else "")
+                      + f"{(step - start) / (time.time() - t0):.1f} it/s", flush=True)
             if step % args.eval_every == 0 or step == args.steps:
                 v = evaluate(model, teacher, valid, dev, frozen=frozen)
                 vd = evaluate(model, teacher, valid, dev, degraded=True, frozen=frozen)
                 vs = evaluate(model, teacher, valid, dev, degraded="severe", frozen=frozen) if args.severe > 0 else 0.0
-                log.append({"step": step, "valid_cos": v, "valid_cos_degraded": vd, "valid_cos_severe": vs})
+                entry = {"step": step, "valid_cos": v, "valid_cos_degraded": vd, "valid_cos_severe": vs}
+                if pause_valid:
+                    for w in (50, 180):
+                        entry[f"pauses_{w}"] = pz.pause_eval(model, frozen, pause_valid, dev, window=w)
+                log.append(entry)
                 print(f"== step {step} valid cos {v:.4f} degraded {vd:.4f} severe {vs:.4f}", flush=True)
+                for w in (50, 180) if pause_valid else ():
+                    print(f"   after a pause, look-back {w / 100:.1f} s: "
+                          + " ".join(f"{k} {c:.4f}" for k, c in entry[f"pauses_{w}"].items()), flush=True)
                 torch.save({"model": model.state_dict(), "cfg": cfg, "step": step}, out / "encoder.pt")
                 (out / "log.json").write_text(json.dumps(log, indent=1))
             if step >= args.steps:

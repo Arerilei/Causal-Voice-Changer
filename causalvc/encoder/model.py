@@ -96,13 +96,19 @@ class StreamingEncoder(nn.Module):
             h = F.gelu(self.conv2(F.pad(h, (3, 0))))
         return h.transpose(1, 2)
 
-    def forward(self, wav: torch.Tensor) -> torch.Tensor:
-        """(B, N) -> (B, T, out_dim). Output step t is content frame t - lookahead."""
+    def forward(self, wav: torch.Tensor, window: int | None = None, start: torch.Tensor | None = None) -> torch.Tensor:
+        """(B, N) -> (B, T, out_dim). Output step t is content frame t - lookahead.
+
+        Training only: `window` attends fewer frames back than the trained window (the runtime's look-back);
+        `start` [B] (frames) hides everything before it from attention, as if each stream began there."""
         x = self.frontend(wav)
         t = x.shape[1]
         pos = torch.arange(t, device=x.device)
         rel = pos[:, None] - pos[None, :]
-        mask = (rel >= 0) & (rel <= self.window)
+        mask = (rel >= 0) & (rel <= (self.window if window is None else min(int(window), self.window)))
+        if start is not None:
+            mask = (mask[None, None] & (pos[None, None, None, :] >= start[:, None, None, None])) | (rel == 0)  # a frame
+            # before `start` still sees itself (an all-hidden row would be NaN); those frames carry no loss
         for blk in self.blocks:
             x = blk(x, mask, pos)
         return self.head(self.norm(x))
