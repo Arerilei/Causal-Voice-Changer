@@ -213,7 +213,9 @@ at start when `check_at_launch` is on; see causalvc/update.py. Update:
 ```jsonc
 {"state": "available", // idle, checking, none (up to date), available, downloading, ready, installing,
                        // error (a check or download failed), failed (the last install did not finish)
- "current": "v0.3.0", "version": "v0.4.0", "name": "…", "notes": "release notes (Markdown)",
+ "current": "v0.3.0", "version": "v0.4.0", "name": "…", "notes": "release notes (plain text)",
+ "history": [{"version": "v0.3.1", "date": "2026-11-20", "notes": "…"}], // with "available": up to 10
+                               // earlier releases, newest first, for Previous release notes
  "url": "https://github.com/…/releases/tag/v0.4.0", "progress": 0.0, // 0-1 while downloading
  "error": "", "manual": false, // the last check was asked for
  "git": false,                 // a git checkout: offer the release page, never install

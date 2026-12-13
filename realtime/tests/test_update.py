@@ -67,6 +67,20 @@ class ReleaseNotes(unittest.TestCase):
                          "• Better handling for low voices\n\n"
                          "No retraining is needed: 2*3*4 stays.")
 
+    def test_history_lists_older_published_releases_newest_first(self):
+        def rel(tag, body="", **kw):
+            return {"tag_name": tag, "body": body, "published_at": "2026-12-03T16:15:43Z", **kw}
+
+        releases = [rel("v0.4.5"), rel("v0.5.0"), rel("v0.6.0"), rel("v0.4.10", "## Fixes\n- one"),
+                    rel("v0.4.9", prerelease=True), rel("v0.4.8", draft=True), rel("nightly"), "junk",
+                    {"tag_name": None}, rel("v0.4.4.1", published_at=None)]
+        past = update.history_info(releases, "v0.5.0")
+        self.assertEqual([r["version"] for r in past], ["v0.4.10", "v0.4.5", "v0.4.4.1"])
+        self.assertEqual(past[0], {"version": "v0.4.10", "date": "2026-12-03", "notes": "Fixes\n• one"})
+        self.assertEqual(past[2]["date"], "")
+        self.assertEqual(len(update.history_info(releases, "v0.5.0", count=1)), 1)
+        self.assertEqual(update.history_info(releases, "nightly"), [])
+
 
 def fake_project(root: Path, version: str, files: dict) -> None:
     root.mkdir(parents=True, exist_ok=True)
@@ -183,11 +197,14 @@ class UpdaterStates(unittest.TestCase):
             u = update.Updater("realtime", emit, root)
         return u, events, done
 
-    def run_check(self, u, done, manual, release=None, error=None):
+    PAST = [{"version": "v0.3.0", "date": "2026-11-20", "notes": "• older"}]
+
+    def run_check(self, u, done, manual, release=None, error=None, history=None):
         done.clear()
         rel = update.release_info(release or RELEASE_JSON, "-linux-x86_64.tar.gz")
         side = mock.Mock(side_effect=error) if error else mock.Mock(return_value=rel)
-        with mock.patch.object(update, "latest", side):
+        with mock.patch.object(update, "latest", side), \
+                mock.patch.object(update, "history", history or mock.Mock(return_value=self.PAST)):
             u.check(manual)
             self.assertTrue(done.wait(5))
 
@@ -197,6 +214,14 @@ class UpdaterStates(unittest.TestCase):
             self.run_check(u, done, manual=False)
             self.assertEqual(events[-1]["state"], "available")
             self.assertEqual(events[-1]["version"], "v0.4.0")
+            self.assertEqual(events[-1]["history"], self.PAST)
+
+    def test_earlier_notes_that_fail_to_load_still_offer_the_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u, events, done = self.make(tmp)
+            self.run_check(u, done, manual=False, history=mock.Mock(side_effect=OSError("rate limited")))
+            self.assertEqual(events[-1]["state"], "available")
+            self.assertEqual(events[-1]["history"], [])
 
     def test_skipped_version_is_quiet_at_launch_but_shown_when_asked(self):
         with tempfile.TemporaryDirectory() as tmp:

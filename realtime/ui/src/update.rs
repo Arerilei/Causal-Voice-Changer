@@ -26,6 +26,8 @@ pub struct UpdateInfo {
     pub version: String,
     pub name: String,
     pub notes: String,
+    /// The releases before `version`, newest first, sent with "available".
+    pub history: Vec<PastRelease>,
     pub url: String,
     pub progress: f32,
     pub error: String,
@@ -46,8 +48,20 @@ pub enum UpdateMsg {
     /// Check for updates at launch.
     SetCheck(bool),
     OpenPage,
+    /// Show or hide the earlier releases' notes.
+    ToggleHistory,
     /// Close the window (a download carries on).
     Dismiss,
+}
+
+/// An earlier release, under Previous release notes in the update window.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PastRelease {
+    pub version: String,
+    /// YYYY-MM-DD, or empty.
+    pub date: String,
+    pub notes: String,
 }
 
 /// What the app does next.
@@ -69,6 +83,8 @@ pub struct Updates {
     pub info: Option<UpdateInfo>,
     /// The update window is open.
     pub open: bool,
+    /// Previous release notes are shown in the update window.
+    pub history_open: bool,
 }
 
 impl Updates {
@@ -81,6 +97,7 @@ impl Updates {
             match info.state.as_str() {
                 "available" | "failed" => {
                     self.open = true;
+                    self.history_open = false;
                     Effect::None
                 }
                 "ready" => Effect::Install,
@@ -128,6 +145,10 @@ impl Updates {
                 Effect::Send("set_update_check", json!({ "on": on }))
             }
             UpdateMsg::OpenPage => Effect::Open(url),
+            UpdateMsg::ToggleHistory => {
+                self.history_open = !self.history_open;
+                Effect::None
+            }
             UpdateMsg::Dismiss => {
                 self.open = false;
                 Effect::None
@@ -142,11 +163,15 @@ impl Updates {
         let info = self.info.as_ref()?;
         let dialog = match info.state.as_str() {
             "available" => {
+                let has_history = !info.history.is_empty();
+                // With the earlier notes open, the new ones give up some room so the window keeps its size.
+                let notes_height = if has_history && self.history_open { 120.0 } else { 240.0 };
                 let notes = (!info.notes.is_empty()).then(|| {
                     widget::container(widget::scrollable(
-                        widget::text::body(info.notes.as_str()).width(Length::Fill),
+                        widget::container(widget::text::body(info.notes.as_str()).width(Length::Fill))
+                            .padding(clear_of_scrollbar()),
                     ))
-                    .max_height(240.0)
+                    .max_height(notes_height)
                 });
                 let mut dialog = widget::dialog()
                     .title(fl!("update-available-title", version = info.version.clone()))
@@ -168,6 +193,9 @@ impl Updates {
                 if let Some(notes) = notes {
                     dialog = dialog.control(notes);
                 }
+                if has_history {
+                    dialog = dialog.control(self.history(&info.history));
+                }
                 dialog
             }
             "downloading" | "ready" | "installing" => widget::dialog()
@@ -187,6 +215,49 @@ impl Updates {
             _ => return None,
         };
         Some(dialog.into())
+    }
+
+    /// Previous release notes: a toggle, and when open the earlier releases' notes, newest first.
+    fn history<'a>(&self, history: &'a [PastRelease]) -> Element<'a, UpdateMsg> {
+        let space = cosmic::theme::spacing();
+        let chevron = if self.history_open { "go-down-symbolic" } else { "go-next-symbolic" };
+        let toggle = widget::button::custom(
+            widget::row::with_capacity(2)
+                .push(widget::icon::from_name(chevron).size(16))
+                .push(widget::text::body(fl!("update-history")))
+                .spacing(space.space_xs)
+                .align_y(cosmic::iced::Alignment::Center),
+        )
+        .class(cosmic::theme::Button::Text)
+        .on_press(UpdateMsg::ToggleHistory);
+        let mut column = widget::column::with_capacity(2).push(toggle).spacing(space.space_xs);
+        if self.history_open {
+            let releases = history.iter().map(|release| {
+                let title = if release.date.is_empty() {
+                    release.version.clone()
+                } else {
+                    format!("{} · {}", release.version, release.date)
+                };
+                widget::column::with_capacity(2)
+                    .push(widget::text::heading(title))
+                    .push_maybe(
+                        (!release.notes.is_empty())
+                            .then(|| widget::text::body(release.notes.as_str()).width(Length::Fill)),
+                    )
+                    .spacing(space.space_xxs)
+                    .into()
+            });
+            column = column.push(
+                widget::container(widget::scrollable(
+                    widget::column::with_children(releases)
+                        .spacing(space.space_m)
+                        .width(Length::Fill)
+                        .padding(clear_of_scrollbar()),
+                ))
+                .max_height(240.0),
+            );
+        }
+        column.into()
     }
 
     /// The settings: this version, checking at launch, and checking now.
@@ -230,6 +301,11 @@ impl Updates {
             )
             .into()
     }
+}
+
+/// Room on the right of a scrolled text, so the scrollbar does not cover its line ends.
+fn clear_of_scrollbar() -> [u16; 4] {
+    [0, cosmic::theme::spacing().space_s, 0, 0]
 }
 
 /// Open an address in the default browser.
@@ -281,6 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn earlier_notes_open_on_request_and_start_closed_each_time() {
+        let mut updates = Updates::default();
+        let past = PastRelease { version: "v8.0.0".into(), date: "2026-12-01".into(), notes: "• older".into() };
+        updates.on_info(UpdateInfo { history: vec![past], ..info("available", false) });
+        assert!(!updates.history_open);
+        assert!(matches!(updates.on_msg(UpdateMsg::ToggleHistory), Effect::None));
+        assert!(updates.history_open && updates.dialog().is_some());
+        updates.on_msg(UpdateMsg::Later);
+        updates.on_info(info("idle", false));
+        updates.on_info(info("available", true));
+        assert!(updates.open && !updates.history_open);
+    }
+
+    #[test]
     fn a_git_checkout_opens_the_release_page_instead() {
         let mut updates = Updates::default();
         updates.on_info(UpdateInfo { git: true, url: "https://x".into(), ..info("available", false) });
@@ -293,5 +383,10 @@ mod tests {
             serde_json::from_value(json!({"state": "available", "version": "v2", "progress": 0.5})).unwrap();
         assert_eq!(parsed.state, "available");
         assert!(!parsed.check_at_launch);
+        assert!(parsed.history.is_empty());
+        let parsed: UpdateInfo =
+            serde_json::from_value(json!({"state": "available", "history": [{"version": "v1", "notes": "• a"}]})).unwrap();
+        assert_eq!(parsed.history[0].version, "v1");
+        assert_eq!(parsed.history[0].date, "");
     }
 }
