@@ -169,5 +169,14 @@ class EncoderUpdateTest(unittest.TestCase):
                 self.assertEqual(voice.own_parts({}, [self.tmp], decoder), carried)
 
 
+class SharedVersionsTest(unittest.TestCase):
+    def test_every_earlier_version_is_updated_and_the_current_one_is_not(self):
+        for current, old in ((weights.ENCODER_SHA, weights.OLD_ENCODERS), (weights.TRACKER_SHA, weights.OLD_TRACKERS)):
+            self.assertNotIn(current, old)  # else every start would download it again
+            self.assertEqual(len(set(old)), len(old))
+            self.assertTrue(all(len(digest) == 64 for digest in (current, *old)))
+        self.assertEqual(len(weights.OLD_ENCODERS), 2)  # the shipped encoder and the first update
+
+
 if __name__ == "__main__":
     unittest.main()

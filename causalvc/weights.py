@@ -46,12 +46,16 @@ TRACKER_URL = os.environ.get("CAUSALVC_TRACKER_URL", "https://huggingface.co/buc
 TRACKER_SHA = "ac6ee223f724068f9e271e55f9b9e07a748a9bad38fc9b41d406e8abbfa5a13f"
 OLD_TRACKERS = ("a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",)
 #: The content encoder every voice runs on, the same way: the shipped one fine-tuned to hear words through other
-#: people talking, mic noise and room echo, while what it says about clean speech stays the same (so voices built on
-#: the old one keep working). It replaces a base's encoder.pt only while that is one of OLD_ENCODERS. An empty
-#: CAUSALVC_ENCODER_URL turns the update off.
-ENCODER_URL = os.environ.get("CAUSALVC_ENCODER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-encoder-v2.pt?download=true")
-ENCODER_SHA = "3491fb83cf543ee0c581d9dc2106bd655c11fec84d7aeb3ba15ec757bdf0a3ee"
-OLD_ENCODERS = ("4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",)
+#: people talking, mic noise and room echo, and the first word after a silent pause (a mic gate, noise suppression,
+#: a fresh start), while what it says about clean speech stays the same (so voices built on the earlier ones keep
+#: working). It replaces a base's encoder.pt only while that is one of OLD_ENCODERS (the shipped one, then the first
+#: update). An empty CAUSALVC_ENCODER_URL turns the update off.
+ENCODER_URL = os.environ.get("CAUSALVC_ENCODER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-encoder-v3.pt?download=true")
+ENCODER_SHA = "a985a08bb862d1b50426de4bb2e23dafd95a8c383e1e580695e3cedc3337e94a"
+OLD_ENCODERS = (
+    "4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",
+    "3491fb83cf543ee0c581d9dc2106bd655c11fec84d7aeb3ba15ec757bdf0a3ee",
+)
 
 #: Where an earlier version downloaded today's default as an opt-in base: taken over instead of downloading it again.
 EARLIER_DEFAULT_FOLDERS = ("causalvc-base-v4.5",)
