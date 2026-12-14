@@ -196,11 +196,11 @@ class CudaGraphTest(unittest.TestCase):
         from pathlib import Path
         from causalvc.decoder.model import Decoder
         from causalvc.fast import FastStreamingVC
-        from causalvc.voice import load
+        from causalvc.voice import load, open_part
 
         device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
         spec = load(find_voice().model_path)
-        ck = torch.load(spec["decoder"], map_location="cpu")
+        ck = torch.load(open_part(spec["decoder"]), map_location="cpu")
         cfg = {**ck["cfg"], "tone": 2, "expressive": True}
         dec = Decoder(len(ck["speakers"]), **cfg)
         own = dec.state_dict()
@@ -462,6 +462,56 @@ class CudaGraphTest(unittest.TestCase):
             torch.manual_seed(0)
             ye = torch.cat([ref_vc.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
             self.assertLess(float((yg - ye).abs().max().item()), 1e-4)
+
+    def test_pitch_ahead_eliminates_late_stall_and_matches_cuda_graph(self):
+        import os
+        from unittest import mock
+        from causalvc.fast import FastStreamingVC
+        from causalvc.stream import StreamingVC
+        from causalvc.voice import load
+
+        device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+        spec = load(find_voice().model_path)
+        with mock.patch.dict(os.environ, {"CAUSALVC_PITCH_AHEAD": "0"}):
+            legacy = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=False)
+        vc = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=True)
+        eager = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=False)
+        slow = StreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"])
+        if not (vc.dec.source.glide == "next" and vc.base_delay - 1 >= vc.pitch.lookahead + 1):
+            self.skipTest("voice does not activate pitch_ahead")
+        self.assertEqual(vc.pitch_ahead, 1)
+        self.assertEqual(vc.late, 0)
+        self.assertEqual(vc.delay, legacy.delay - 1)
+        self.assertEqual(slow.delay, vc.delay)
+        for m in (vc, eager):
+            m.set_voice(spec["speaker"], semitones=4.0)
+        vc.prepare(480)
+        self.assertIsNotNone(vc.graph)
+        # Mirror prepare(480)'s 4 s silence prewarm on eager so both start with the same encoder cache.
+        eager.prepare(480)
+        for _ in range(13):
+            eager.process(torch.zeros(32 * 480, device=device))
+        for _ in range(3):
+            eager.process(torch.zeros(480, device=device))
+        x = speech_like(0.5).to(device)
+        torch.manual_seed(0)
+        out_g = torch.cat([vc.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+        torch.manual_seed(0)
+        out_e = torch.cat([eager.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+        self.assertTrue(torch.isfinite(out_g).all())
+        self.assertGreater(float(out_g.abs().max()), 1e-2)
+        rms = lambda t: float(t.pow(2).mean().sqrt())  # noqa: E731
+        self.assertLess(rms(out_g - out_e), 1e-3 * rms(out_e))
+        # copy_frontend_state must not paste encoder caches when the encoder signature differs.
+        other = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=False)
+        other.prepare(480)
+        other._enc_sig = ("different-encoder", 2, 160, 180)
+        other.copy_frontend_state(vc)
+        self.assertEqual(other.frames, 0)
+        for k, v in other.st.items():
+            prefix = k[0] if isinstance(k, tuple) else k
+            if isinstance(prefix, str) and prefix.startswith("e."):
+                self.assertEqual(float(v.abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":

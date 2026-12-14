@@ -112,7 +112,7 @@ RNNOISE_DELAY_SECONDS = 0.020
 #: is trimmed by dropping silent blocks (see ``queue_output``).  The margin
 #: is at least twice the recent inference time, so trimming never leaves the
 #: output at risk of running dry.
-BACKLOG_MARGIN_SECONDS = 0.025
+BACKLOG_MARGIN_SECONDS = 0.010
 #: Post-gain peak below which a block counts as silence (-60 dBFS: safely above
 #: neural decoder silence even at +24 dB output gain, well below whispers).
 BACKLOG_SILENCE_PEAK = 1e-3
@@ -270,7 +270,10 @@ class RealtimeEngine:
         self.output_flowing = False
         #: The input denoiser in use (RNNoise or Hushwire), or None; read by the audio callback.
         self.active_denoiser = None
+        self.active_denoise_method = None
         self.active_denoise_delay = 0.0
+        self.active_denoise_reported_delay = 0.0
+        self.parallel_denoise_active = False
         #: Denoisers built for the current stream, by method (switching back keeps their state).
         self.denoisers = {}
         self.denoise_lock = threading.RLock()
@@ -1413,12 +1416,22 @@ class RealtimeEngine:
                     self.settings.__dict__.update(voice_settings)
                 self._swap_old_voice = (old, old_gain_ratio)
                 self._swap_fade_pending = True
+                if self.function == "vc":
+                    self.delay_time += voice.delay_seconds - old.delay_seconds
+                    with self.__dict__.setdefault("denoise_lock", threading.RLock()):
+                        active = getattr(self, "active_denoiser", None)
+                        method = getattr(self, "active_denoise_method", None)
+                        delay = getattr(self, "active_denoise_delay", 0.0)
+                        prev_reported = getattr(self, "active_denoise_reported_delay", 0.0)
+                        parallel = active is not None and self.can_parallel_denoise(method, delay, voice)
+                        reported = 0.0 if parallel else delay
+                        self.delay_time += reported - prev_reported
+                        self.parallel_denoise_active = parallel
+                        self.active_denoise_reported_delay = reported
         except Exception as error:
             raise EngineError(
                 "model_load_failed", f"Could not load {model.model_path.name}: {error}", model=model.name
             ) from error
-        if self.function == "vc":
-            self.delay_time += voice.delay_seconds - old.delay_seconds
         if not checkpoint and getattr(self, "loudness", None) is not None:
             self.loudness.reset()
         if not checkpoint and getattr(self, "output_lpf", None) is not None:
@@ -1454,13 +1467,17 @@ class RealtimeEngine:
         self._last_vc_sample = 0.0
         # Input denoisers are built on demand for this stream (refresh_denoiser).
         self.active_denoiser = None
+        self.active_denoise_method = None
         self.active_denoise_delay = 0.0
+        self.active_denoise_reported_delay = 0.0
+        self.parallel_denoise_active = False
         self.denoisers = {}
         self.treble_softener = None  # refresh_treble_softener builds this stream's
         self.formant_shifter = None  # refresh_formant_shifter builds this stream's
         self.output_lpf = None  # refresh_output_lpf builds this stream's
         # Per-stream counters (see __init__).
         self.trimmed_frames = 0
+        self.recent_infer_peak_s = 0.0
         self._output_seams = {}
         self.native_inflight_frames = 0
         self.output_underruns = 0
@@ -1977,15 +1994,25 @@ class RealtimeEngine:
             filtered, self.input_hpf_zi = sosfilt(self.input_hpf_sos, indata.astype(np.float64), zi=self.input_hpf_zi)
             indata = filtered.astype(np.float32)
         denoised = self.ingest_block(indata)
+        parallel = bool(denoised and self.function == "vc" and getattr(self, "_last_ingest_parallel", False))
         block = (self.input_wav_denoise if denoised else self.input_wav)[-self.block_frame :]
         # Every block is converted, silence included: the model's own state has to keep running.
         if self.function == "vc":
-            output = self.voice.process(block)
+            if parallel:
+                raw_block = self.input_wav[-self.block_frame :]
+                clean_block = self.input_wav_denoise[-self.block_frame :]
+                gate_block = getattr(self, "_input_gate_gains", None)
+                output = self.voice.process(raw_block, clean=clean_block, gate=gate_block)
+            else:
+                output = self.voice.process(block)
             swap_old = self.__dict__.pop("_swap_old_voice", None)
             if swap_old is not None:
                 old_voice, old_gain_ratio = swap_old
                 try:
-                    old_out = old_voice.process(block)
+                    if parallel and getattr(old_voice, "parallel_clean_shift", 0) == getattr(self.voice, "parallel_clean_shift", 0):
+                        old_out = old_voice.process(raw_block, clean=clean_block, gate=gate_block)
+                    else:
+                        old_out = old_voice.process(block)
                     n = min(SWAP_FADE_SAMPLES, output.shape[0], old_out.shape[0])
                     if n > 0:
                         t = torch.linspace(0.0, torch.pi, n, device=output.device, dtype=output.dtype)
@@ -2032,6 +2059,18 @@ class RealtimeEngine:
         """Built denoisers are kept per method, and per model for Hushwire, so switching back is instant."""
         return f"hushwire:{self.settings.hushwire_model}" if method == "hushwire" else method
 
+    def can_parallel_denoise(self, method, delay, voice=None):
+        """True when this denoiser's delay can be absorbed inside the voice's lookahead (zero added latency)."""
+        if self.function != "vc" or self.samplerate != 48000:
+            return False
+        if os.environ.get("CAUSALVC_PARALLEL_DENOISE", "1") in ("0", "off", "false"):
+            return False
+        if method != "rnnoise" or delay <= 0.0:
+            return False
+        v = self.voice if voice is None else voice
+        shift = int(getattr(v, "parallel_clean_shift", 0))
+        return shift > 0 and round(delay * self.samplerate) == 480 * shift
+
     def refresh_denoiser(self):
         """Use the input denoiser the settings ask for, keeping the reported delay in step."""
         with self.denoise_lock:
@@ -2045,13 +2084,21 @@ class RealtimeEngine:
                     self.denoisers[key] = self.build_denoiser(method)
                 chosen = self.denoisers[key]
             denoiser, delay = chosen or (None, 0.0)
-            if denoiser is self.active_denoiser:
+            parallel = (denoiser is not None) and self.can_parallel_denoise(method, delay)
+            reported_delay = 0.0 if parallel else delay
+            if denoiser is self.active_denoiser and parallel == self.parallel_denoise_active:
                 return
-            self.delay_time += delay - self.active_denoise_delay
+            self.delay_time += reported_delay - self.active_denoise_reported_delay
             self.active_denoiser, self.active_denoise_delay = denoiser, delay
+            self.active_denoise_method = method if denoiser is not None else None
+            self.parallel_denoise_active = parallel
+            self.active_denoise_reported_delay = reported_delay
             names = {"rnnoise": "RNNoise", "hushwire": f"Hushwire (Amazon Voice Focus, {self.settings.hushwire_model})"}
             if denoiser is not None:
-                printt("Input noise reduction: %s, %d ms", names[method], round(delay * 1000))
+                if parallel:
+                    printt("Input noise reduction: %s, 0 ms added (parallel in model lookahead)", names[method])
+                else:
+                    printt("Input noise reduction: %s, %d ms", names[method], round(delay * 1000))
             elif self.settings.input_denoise:
                 printt("Input noise reduction: %s is not available, so the input is not denoised", names[method])
             else:
@@ -2138,18 +2185,20 @@ class RealtimeEngine:
         """
         settings = self.settings
         gate = self.__dict__.setdefault("noise_gate", NoiseGate(self.samplerate))
-        denoiser = self.active_denoiser
+        with self.__dict__.setdefault("denoise_lock", threading.RLock()):
+            denoiser = self.active_denoiser
+            parallel = bool(denoiser is not None and getattr(self, "parallel_denoise_active", False))
+        self._last_ingest_parallel = parallel
         if denoiser is None:
             gated = gate.process(indata, settings.noise_gate_db)
-            self.input_wav[: -self.block_frame] = self.input_wav[self.block_frame :].clone()
             self.input_wav[-gated.shape[0] :] = torch.from_numpy(gated).to(self.config.device)
             return False
-        self.input_wav[: -self.block_frame] = self.input_wav[self.block_frame :].clone()
-        self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(self.config.device)
         # Both denoisers keep a recurrent state, so they see continuous raw audio in order.
-        self.input_wav_denoise[: -self.block_frame] = self.input_wav_denoise[self.block_frame :].clone()
         denoised = gate.process(denoiser.process(indata), settings.noise_gate_db)
         self.input_wav_denoise[-self.block_frame :] = torch.from_numpy(denoised).to(self.config.device)
+        if parallel:
+            self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(self.config.device)
+            self._input_gate_gains = torch.from_numpy(gate.last_frame_gains).to(self.config.device)
         return True
 
     def finish_block(self, output, start_time):
@@ -2177,7 +2226,6 @@ class RealtimeEngine:
         self.loudness.process(before_gain)
         # Smooth gain-envelope peak limiter (transparent below -1 dBFS, no low-knee tanh buzz).
         output_limiter = self.__dict__.setdefault("output_limiter", PeakLimiter(self.samplerate))
-        monitor_limiter = self.__dict__.setdefault("monitor_limiter", PeakLimiter(self.samplerate))
         gained = before_gain * np.float32(settings.output_gain)
         output_mono = output_limiter.process(gained)
         # The file-player volume is applied after conversion, so each 1% step controls the audible result.
@@ -2187,13 +2235,22 @@ class RealtimeEngine:
             monitor_src = gained * vol
         else:
             monitor_src = gained
-        monitor_mono = monitor_limiter.process(monitor_src * np.float32(settings.monitor_gain))
-        monitor_mono = monitor_mono * self.monitor_mute_gain(monitor_mono.shape[0])
+        monitor_active = self.monitor_queue is not None or self.monitor_device_index is not None
+        if monitor_active:
+            if not getattr(self, "_monitor_was_active", False):
+                self.monitor_limiter = PeakLimiter(self.samplerate)
+            self._monitor_was_active = True
+            monitor_limiter = self.__dict__.setdefault("monitor_limiter", PeakLimiter(self.samplerate))
+            monitor_mono = monitor_limiter.process(monitor_src * np.float32(settings.monitor_gain))
+            monitor_mono = monitor_mono * self.monitor_mute_gain(monitor_mono.shape[0])
+        else:
+            self._monitor_was_active = False
+            monitor_mono = None
         meter_now = time.perf_counter()
         if meter_now - self.last_output_meter_update >= METER_INTERVAL_SECONDS:
             self.latest_output_meter = peak_meter(output_mono)
             self.latest_monitor_meter = (
-                0.0 if self.monitor_device_index is None else peak_meter(monitor_mono)
+                0.0 if (self.monitor_device_index is None or monitor_mono is None) else peak_meter(monitor_mono)
             )
             if self.function == "vc" and hasattr(self, "voice") and hasattr(self.voice, "latest_pitch_hz"):
                 in_hz, out_hz = self.voice.latest_pitch_hz()
@@ -2205,9 +2262,12 @@ class RealtimeEngine:
             self.last_output_meter_update = meter_now
         self.native_inflight_frames = 0
         self.queue_output(self.output_queue, output_mono)
-        self.queue_output(self.monitor_queue, monitor_mono)
+        if monitor_mono is not None:
+            self.queue_output(self.monitor_queue, monitor_mono)
         if self.running:
-            self.latest_infer_time = int((time.perf_counter() - start_time) * 1000)
+            infer_s = time.perf_counter() - start_time
+            self.latest_infer_time = int(infer_s * 1000)
+            self.recent_infer_peak_s = max(infer_s, getattr(self, "recent_infer_peak_s", 0.0) * 0.99)
         return output_mono
 
     def queued_frames(self, target):
@@ -2229,7 +2289,8 @@ class RealtimeEngine:
             seams[id(target)] = seam
         silent = block.size == 0 or float(np.max(np.abs(block))) < BACKLOG_SILENCE_PEAK
         if not self.file_source_active and silent:
-            margin = max(BACKLOG_MARGIN_SECONDS, 2 * self.latest_infer_time / 1000)
+            infer_s = max(self.latest_infer_time / 1000, getattr(self, "recent_infer_peak_s", 0.0))
+            margin = max(BACKLOG_MARGIN_SECONDS, 2 * infer_s)
             queued = self.queued_frames(target)
             if isinstance(target, AudioFrameFifo):
                 # Input and output share the device's timing, so just before a block is written the queue
