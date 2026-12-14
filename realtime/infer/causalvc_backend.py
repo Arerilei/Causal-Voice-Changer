@@ -78,6 +78,7 @@ class CausalVC:
             raise ValueError(f"{self.speaker} is not a voice of {spec['decoder']}")
         self.block_multiple = BLOCK_MULTIPLE if getattr(self.vc, "hop100", True) else BLOCK_MULTIPLE_50HZ
         self.delay_seconds = getattr(self.vc, "delay", DELAY) / 100.0
+        self.parallel_clean_shift = int(getattr(self.vc, "clean_shift", 0))
         # The voice's index (content frames of its own audio), when its file carries one.
         self.has_index = bool(spec.get("index"))
         if self.has_index:
@@ -166,8 +167,10 @@ class CausalVC:
     def reset_stream_state(self):
         self.vc.reset()
 
-    def process(self, block):
+    def process(self, block, clean=None, gate=None):
         """One block of 48 kHz mono samples (a torch tensor) -> the same length."""
+        if clean is not None and self.parallel_clean_shift > 0:
+            return self.vc.process(block, clean=clean, gate=gate)
         return self.vc.process(block)
 
     @property

@@ -35,10 +35,13 @@ class NoiseGate:
         self.hold_remaining = 0
         self.sq_window: deque[float] = deque(maxlen=RMS_WINDOW_STEPS)
         self.sidechain_zi = sosfilt_zi(self.sidechain_sos) * 0.0
+        self.last_frame_gains = np.ones(0, dtype=np.float32)
 
     def process(self, block: np.ndarray, threshold_db: float) -> np.ndarray:
         audio = np.asarray(block, dtype=np.float32)
+        frame = max(1, round(0.010 * self.samplerate))
         if audio.size == 0:
+            self.last_frame_gains = np.ones(0, dtype=np.float32)
             return audio
         if threshold_db <= OFF_DB:
             self.gain = 1.0
@@ -47,11 +50,13 @@ class NoiseGate:
             self.sq_window.clear()
             # Keep sidechain state warm without modifying audio.
             _, self.sidechain_zi = sosfilt(self.sidechain_sos, audio.astype(np.float64), zi=self.sidechain_zi)
+            self.last_frame_gains = np.ones(max(1, audio.shape[0] // frame), dtype=np.float32)
             return audio
 
         # Detect speech energy on a 100 Hz high-passed sidechain so subsonic bumps/hum do not false-trigger.
         det, self.sidechain_zi = sosfilt(self.sidechain_sos, audio.astype(np.float64), zi=self.sidechain_zi)
         out = np.empty_like(audio)
+        gains = np.empty_like(audio)
         close_db = float(threshold_db) - HYSTERESIS_DB
         pos = 0
         total = audio.shape[0]
@@ -91,11 +96,19 @@ class NoiseGate:
 
             if prev_gain == 1.0 and new_gain == 1.0:
                 out[pos:end] = chunk
+                gains[pos:end] = 1.0
             elif prev_gain == 0.0 and new_gain == 0.0:
                 out[pos:end] = 0.0
+                gains[pos:end] = 0.0
             else:
                 ramp = np.linspace(prev_gain, new_gain, n, endpoint=True, dtype=np.float32)
                 out[pos:end] = chunk * ramp
+                gains[pos:end] = ramp
             pos = end
 
+        n_frames = total // frame
+        if n_frames > 0:
+            self.last_frame_gains = gains[: n_frames * frame].reshape(n_frames, frame).mean(axis=1).astype(np.float32)
+        else:
+            self.last_frame_gains = np.array([float(gains.mean())], dtype=np.float32)
         return out

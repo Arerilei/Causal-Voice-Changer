@@ -81,7 +81,19 @@ REPAIR_GATE_DB = float(os.environ.get("CAUSALVC_ROUGH_REPAIR_GATE_DB", "0"))  # 
 _env_treble = os.environ.get("CAUSALVC_ROUGH_TREBLE_DB", "-12")
 ROUGH_TREBLE_DB = float("inf") if _env_treble.lower() in ("off", "inf") else float(_env_treble)
 _P_LAGS = 21  # lags 0.95..1.05 periods
-_P_SPAN = 4000  # samples compared per lag: 3 periods + 5 % at 50 Hz
+_P_SPAN = 3072  # 48 kHz samples compared per lag: 3 periods at 50 Hz = 2880 (+ margin)
+_p_cache: dict = {}
+
+
+def _p_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """periodicity_frames' sample offsets and lag fractions on this device (cached before CUDA graph capture)."""
+    key = str(device)
+    if key not in _p_cache:
+        _p_cache[key] = (
+            torch.arange(_P_SPAN, device=device, dtype=torch.float32),
+            torch.linspace(0.95, 1.05, _P_LAGS, device=device, dtype=torch.float32),
+        )
+    return _p_cache[key]
 
 # Octave guard (ADR 0005). The pitch tracker picks its strongest pitch frame by frame; for a moment of period doubling
 # the half-pitch can come out on top while the voice's own pitch is still strongly there, and the output would drop an
@@ -116,15 +128,21 @@ def _og_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch
 
 
 def _subharm_spectra(wav16: torch.Tensor, m: int, base_delay: int) -> torch.Tensor:
-    """Power spectrum [m, _OG_NFFT // 2 + 1] centred on each of the m output frames in wav16 (1120 + 160*m at 16 kHz)."""
+    """Power spectrum [m, _OG_NFFT // 2 + 1] centred on each of the m output frames in wav16."""
     win, s_off, _ = _og_buffers(wav16.device)
     pad = _OG_NWIN // 2
-    wp = F.pad(wav16.float(), (pad, pad))
-    # Frame t corresponds to mel column (off + t - lookahead) = (7 - base_delay + t), centred on sample 160 * that.
-    # In wp (padded by pad on left), window [center - pad : center + pad] starts at index `center`.
-    starts = ((7 - base_delay) + torch.arange(m, device=wav16.device)) * 160
-    starts = starts.clamp(0, wp.shape[0] - _OG_NWIN)
-    frames = wp[starts[:, None] + s_off[None]] * win
+    lead_frames = wav16.shape[0] // 160 - m
+    # Frame t is centred on sample 160 * (lead_frames - base_delay + t). When base_delay == 1 (10 ms causal pitch),
+    # clamping keeps the 60 ms window inside real audio instead of right-padding 10 ms of zeros; for 2 <= base_delay <= 4
+    # the window is centred identically with zero padding.
+    starts = ((lead_frames - base_delay) + torch.arange(m, device=wav16.device)) * 160 - pad
+    if wav16.shape[0] >= _OG_NWIN:
+        starts = starts.clamp(0, wav16.shape[0] - _OG_NWIN)
+        frames = wav16.float()[starts[:, None] + s_off[None]] * win
+    else:
+        wp = F.pad(wav16.float(), (pad, pad))
+        starts = (starts + pad).clamp(0, wp.shape[0] - _OG_NWIN)
+        frames = wp[starts[:, None] + s_off[None]] * win
     return torch.fft.rfft(frames, n=_OG_NFFT, dim=-1).abs().pow(2)
 
 
@@ -176,30 +194,49 @@ def filter_alignment(tight: torch.Tensor, wide: torch.Tensor, rate: float, top: 
     return best
 
 
-def periodicity_frames(buf: torch.Tensor, centres: torch.Tensor, f0: torch.Tensor) -> torch.Tensor:
+def periodicity_frames(
+    buf: torch.Tensor,
+    centres: torch.Tensor,
+    f0: torch.Tensor,
+    end_limit: torch.Tensor | None = None,
+    shift_start: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Best normalised correlation of a 3-period window around each centre (samples in buf, 48 kHz) with itself one
     period on (lags 0.95..1.05 periods), as the offline periodicity measure does; fixed shapes, so a
     recorded graph can run it. -1 where unvoiced or there is not one period to compare."""
     n = buf.shape[0]
     P = SR / f0.float().clamp_min(50.0)
     h = (1.5 * P).floor()
-    start = (centres - h).clamp_min(0.0)
-    end = torch.minimum(centres + h + (1.05 * P).floor() + 2, torch.full_like(P, float(n)))
-    idx = torch.arange(_P_SPAN, device=buf.device, dtype=torch.float32)
-    pos = start[:, None] + idx[None]
-    best = torch.full_like(P, -1.0)
-    for j in range(_P_LAGS):
-        L = (P * (0.95 + 0.10 * j / (_P_LAGS - 1))).round()
-        nlen = end - start - L
-        mask = (idx[None] < nlen[:, None]).float()
-        u = buf[pos.clamp(0, n - 1).long()] * mask
-        w = buf[(pos + L[:, None]).clamp(0, n - 1).long()] * mask
-        cnt = mask.sum(1, keepdim=True).clamp_min(1.0)
-        u = (u - u.sum(1, keepdim=True) / cnt) * mask
-        w = (w - w.sum(1, keepdim=True) / cnt) * mask
-        r = (u * w).sum(1) / ((u * u).sum(1) * (w * w).sum(1) + 1e-12).sqrt()
-        best = torch.where(nlen >= P, torch.maximum(best, r), best)
-    return torch.where(f0 > 0, best, torch.full_like(best, -1.0))
+    lim = torch.full_like(P, float(n)) if end_limit is None else (torch.ones_like(P) * end_limit)
+    end = torch.minimum(centres + h + (1.05 * P).floor() + 2.0, lim)
+    # In parallel-clean mode (shift_start == 1), shift start earlier when end hits the shorter clean lookahead
+    # boundary so 3 full periods still fit down to 50 Hz; with denoiser off (shift_start == 0 / None), bit-identical.
+    base_start = centres - h
+    if shift_start is not None:
+        span = 2.0 * h + (1.05 * P).floor() + 2.0
+        start = torch.lerp(base_start, torch.minimum(base_start, end - span), shift_start).clamp_min(0.0)
+    else:
+        start = base_start.clamp_min(0.0)
+    idx, lags_frac = _p_buffers(buf.device)
+    L = (P[:, None] * lags_frac[None, :]).round()  # [M, _P_LAGS]
+    nlen = (end - start)[:, None] - L  # [M, _P_LAGS]
+    pos = start[:, None, None] + idx[None, None, :]  # [M, 1, _P_SPAN]
+    mask = (idx[None, None, :] < nlen[:, :, None]).float()  # [M, _P_LAGS, _P_SPAN]
+    if end_limit is None:
+        u_idx = pos.clamp(0, n - 1).long()
+        w_idx = (pos + L[:, :, None]).clamp(0, n - 1).long()
+    else:
+        hi = end_limit.long() - 1
+        u_idx = torch.minimum(pos.clamp_min(0.0).long(), hi)
+        w_idx = torch.minimum((pos + L[:, :, None]).clamp_min(0.0).long(), hi)
+    u = buf[u_idx] * mask
+    w = buf[w_idx] * mask
+    cnt = mask.sum(-1, keepdim=True).clamp_min(1.0)
+    u = (u - u.sum(-1, keepdim=True) / cnt) * mask
+    w = (w - w.sum(-1, keepdim=True) / cnt) * mask
+    r = (u * w).sum(-1) / ((u * u).sum(-1) * (w * w).sum(-1) + 1e-12).sqrt()
+    r = torch.where(nlen >= P[:, None], r, torch.full_like(r, -1.0))
+    return torch.where(f0 > 0, r.max(dim=-1).values, torch.full_like(P, -1.0))
 
 
 _TR_N = 1440  # 30 ms at 48 kHz: 33.3 Hz bins
@@ -215,11 +252,16 @@ def _tr_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     return _tr_cache[key]
 
 
-def treble_ratio_frames(buf: torch.Tensor, centres: torch.Tensor) -> torch.Tensor:
+def treble_ratio_frames(
+    buf: torch.Tensor,
+    centres: torch.Tensor,
+    end_limit: torch.Tensor | None = None,
+) -> torch.Tensor:
     """dB of 3-8 kHz over 100-1000 Hz energy in a 30 ms Hann window around each centre (samples in buf, 48 kHz):
     voiced fricatives sit near or above 0 dB, vowels and fry some 20-40 dB below. Fixed shapes (recorded graphs)."""
     win, off = _tr_buffers(buf.device)
-    idx = (centres.long()[:, None] + off[None]).clamp(0, buf.shape[0] - 1)
+    raw_idx = centres.long()[:, None] + off[None]
+    idx = raw_idx.clamp(0, buf.shape[0] - 1) if end_limit is None else torch.minimum(raw_idx.clamp_min(0), end_limit.long() - 1)
     p = torch.fft.rfft(buf[idx].float() * win, dim=1).abs().pow(2)
     return 10.0 * (torch.log10(p[:, _TR_HI].sum(1) + 1e-12) - torch.log10(p[:, _TR_LO].sum(1) + 1e-12))
 
@@ -255,7 +297,8 @@ class FastStreamingVC:
         assert level is None, "the automatic input gain lives in StreamingVC only"
         ckpt = torch.load(open_part(decoder), map_location="cpu")
         self.device, self.speakers = device, ckpt["speakers"]
-        self.enc = load_encoder(encoder_path(encoder or ckpt.get("encoder")), device)
+        enc_src = encoder_path(encoder or ckpt.get("encoder"))
+        self.enc = load_encoder(enc_src, device)
         self.pitch = load_pitch(pitch, device)
         self.dec = Decoder(len(self.speakers), **ckpt["cfg"])
         self.dec.load_state_dict(ckpt["generator"])
@@ -274,8 +317,32 @@ class FastStreamingVC:
         # The same filter as torchaudio.functional.resample, built once (and so recordable in a graph).
         self.resample = torchaudio.transforms.Resample(SR, 16000).to(device)
         self.hop100 = getattr(self.enc, "hop", 320) == 160
-        self.base_delay = (self.pitch.lookahead + PITCH_EDGE_FRAMES) if self.hop100 else DELAY
-        self.late = int(self.dec.source.glide == "next")
+        self.base_delay = max(self.enc.lookahead, self.pitch.lookahead + PITCH_EDGE_FRAMES) if self.hop100 else DELAY
+        glide_next = self.dec.source.glide == "next"
+        want_ahead = os.environ.get("CAUSALVC_PITCH_AHEAD", "1") not in ("0", "off", "false")
+        # With glide="next", Source needs f0[t+1] to glide across frame t. When the pitch tracker can run 1 frame
+        # ahead of base_delay (pitch_delay = base_delay - 1 >= pitch.lookahead + 1), f0[t+1] is already known
+        # when content[t] finishes, eliminating the 10 ms pending_h / late stall (40 ms -> 30 ms).
+        self.pitch_ahead = int(glide_next and want_ahead and (self.base_delay - 1 >= self.pitch.lookahead + 1))
+        self.pitch_delay = self.base_delay - self.pitch_ahead
+        self.late = int(glide_next and not self.pitch_ahead)
+        # Parallel lookahead-absorbed clean path (e.g. RNNoise, 2 frames = 20 ms): active when D_clean = base_delay - 2 >= 1
+        # so causal features + next-frame aperiodicity/rough-repair/s_open stay inside clean audio with 0 ms added latency.
+        self.clean_shift = 2 if self.base_delay >= 3 else 0
+        self.parallel_clean = torch.zeros((), device=device)
+        # Front-end signatures so copy_frontend_state never pastes caches across incompatible encoders/trackers.
+        self._enc_sig = (
+            os.path.abspath(str(enc_src)) if enc_src is not None else None,
+            self.enc.lookahead,
+            getattr(self.enc, "hop", 320),
+            self.enc.window,
+        )
+        self._pitch_sig = (
+            os.path.abspath(str(pitch)) if pitch is not None else None,
+            self.pitch.lookahead,
+            self.pitch_delay,
+        )
+        self._pitch_lead = 1120
         self.rough_repair = os.environ.get("CAUSALVC_ROUGH_REPAIR", "1") not in ("0", "off", "false")
         self.octave_guard = os.environ.get("CAUSALVC_OCTAVE_GUARD", "1") not in ("0", "off", "false")
         self.s_filter = os.environ.get("CAUSALVC_S_FILTER", "1") not in ("0", "off", "false")
@@ -306,6 +373,8 @@ class FastStreamingVC:
         self.look_back = torch.full((), float(self.enc.window), device=device)
         _ps_idx(torch.device(device))
         _tr_buffers(self.look_back.device)
+        _p_buffers(self.look_back.device)
+        _og_buffers(self.look_back.device)
         if self.dec.source.aper:
             _ap_buffers(torch.device(device))
         self.tone_ref = torch.tensor(ckpt.get("tone_ref") or REF_TONE, dtype=torch.float32, device=device)  # what the tone lift aims for
@@ -401,6 +470,9 @@ class FastStreamingVC:
             return
         d = self.device
         self.tail = torch.zeros(TAIL, device=d)  # newest input, 48 kHz
+        self.clean_tail = torch.zeros(TAIL, device=d)  # newest parallel-denoised input, 48 kHz (delayed clean_shift frames)
+        self.gate_tail = torch.ones(TAIL // FRAME, device=d)  # per-frame noise-gate gain aligned with clean_tail
+        self.gate_last = torch.ones(1, device=d)  # previous output frame's gate gain for click-free ramping
         self.st: dict = {}  # per-layer history, created on first use
         self.steps: list[torch.Tensor] = []  # newest encoder outputs [768]; the last is the newest step
         self.phase = torch.zeros(1, dtype=torch.float64, device=d)
@@ -409,6 +481,7 @@ class FastStreamingVC:
         self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
         self.tone_state = torch.cat([self.tone_ref, self.tone_ref.new_zeros(1)])
         self.meter_f0.zero_()
+        self.pending_raw_f0 = torch.zeros(1, device=d)
         self.pending_f0 = torch.zeros(1, device=d)
         self.pending_v = torch.zeros(1, device=d)
         self.pending_h = None  # features of the newest frame, waiting for its excitation (glide="next")
@@ -460,18 +533,38 @@ class FastStreamingVC:
         self.st[key] = s_open[-1:]
         return (before[:, None] + (s_open - before)[:, None] * step).flatten()
 
-    def _s_open(self, buf: torch.Tensor, raw_f0: torch.Tensor, v: torch.Tensor, m: int, D: int, use_v: bool):
-        """Per frame of this block, how far the trained filter may open (see S_TREBLE_DB); with glide="next" for the
-        frames the excitation is rendering (one behind), closed early where the next frame is voiced."""
-        k = torch.arange(m, device=buf.device, dtype=torch.float32)
+    def _s_open(
+        self,
+        buf: torch.Tensor,
+        raw_f0: torch.Tensor,
+        v: torch.Tensor,
+        m: int,
+        D: int,
+        use_v: bool,
+        next_f0: torch.Tensor | None = None,
+        next_v: torch.Tensor | None = None,
+        end_limit: torch.Tensor | None = None,
+    ):
+        """Per frame of this block, how far the trained filter may open (see S_TREBLE_DB); with glide="next" closed
+        early where the next frame is voiced (using next_f0/next_v when pitch runs ahead, or a 1-frame pending hold
+        when late=1)."""
+        have_next = next_f0 is not None
+        cnt = m + 1 if have_next else m
+        rf = torch.cat([raw_f0, next_f0]) if have_next else raw_f0
+        vv = torch.cat([v, next_v]) if (have_next and next_v is not None) else v
+        k = torch.arange(cnt, device=buf.device, dtype=torch.float32)
         centres = buf.shape[0] - (D + m - k) * FRAME + FRAME // 2
-        tr = treble_ratio_frames(buf, centres)
+        tr = treble_ratio_frames(buf, centres, end_limit=end_limit)
         lo, hi = S_TREBLE_DB
-        voicing = (v.clamp(0.0, 1.0) if use_v else torch.ones_like(raw_f0)) * (raw_f0 > 0).float()
+        voicing = (vv.clamp(0.0, 1.0) if use_v else torch.ones_like(rf)) * (rf > 0).float()
         o = ((tr - lo) / (hi - lo)).clamp(0.0, 1.0) * (1.0 - voicing / S_VOICING).clamp(0.0, 1.0)
         _, off = _tr_buffers(buf.device)
-        level = 10.0 * torch.log10(buf[(centres.long()[:, None] + off[None]).clamp(0, buf.shape[0] - 1)].pow(2).mean(1) + 1e-12)
+        raw_idx = centres.long()[:, None] + off[None]
+        l_idx = raw_idx.clamp(0, buf.shape[0] - 1) if end_limit is None else torch.minimum(raw_idx.clamp_min(0), end_limit.long() - 1)
+        level = 10.0 * torch.log10(buf[l_idx].pow(2).mean(1) + 1e-12)
         o = o * ((level - S_FLOOR_DB[0]) / (S_FLOOR_DB[1] - S_FLOOR_DB[0])).clamp(0.0, 1.0)
+        if have_next:
+            return torch.minimum(o[:-1], o[1:])
         if not self.late:
             return o
         pending = self.st.get("s.pending")
@@ -495,18 +588,19 @@ class FastStreamingVC:
         h = F.gelu(e.conv1(self._hist("e.mel", m, 2)))
         h2_pad = 3 if getattr(e, "hop", 320) == 160 else 2
         x = F.gelu(e.conv2(self._hist("e.h", h, h2_pad))).transpose(1, 2)  # [1, n, dim]
+        b, t, c = x.shape
+        cached = self.st["e.k", 0].shape[2] if ("e.k", 0) in self.st else 0
+        total = cached + t
+        # The cache holds the trained window; `look_back` (a tensor, so a recorded graph follows it) may mask the oldest.
+        pos = torch.arange(total, device=x.device)
+        rel = pos[-t:, None] - pos[None, :]
+        mask = (rel >= 0) & (rel <= self.look_back)
         for i, blk in enumerate(e.blocks):
-            b, t, c = x.shape
             q, k, v = blk.qkv(blk.n1(x)).view(b, t, 3, blk.heads, c // blk.heads).permute(2, 0, 3, 1, 4)
             if ("e.k", i) in self.st:
                 k, v = torch.cat([self.st["e.k", i], k], dim=2), torch.cat([self.st["e.v", i], v], dim=2)
-            total = k.shape[2]
             # keep what the next step may attend to: itself plus `window` frames back means `window` cached frames
             self.st["e.k", i], self.st["e.v", i] = k[:, :, -e.window :], v[:, :, -e.window :]
-            # The cache holds the trained window; `look_back` (a tensor, so a recorded graph follows it) may mask the oldest.
-            pos = torch.arange(total, device=x.device)
-            rel = pos[-t:, None] - pos[None, :]
-            mask = (rel >= 0) & (rel <= self.look_back)
             a = F.scaled_dot_product_attention(self._rot(q, total - t, total), self._rot(k, 0, total), v, attn_mask=mask)
             x = x + blk.proj(a.transpose(1, 2).reshape(b, t, c))
             hh = self._hist(("e.c", i), blk.n2(x).transpose(1, 2), blk.kernel - 1)
@@ -523,11 +617,11 @@ class FastStreamingVC:
     # ---- pitch tracker ---------------------------------------------------
 
     def _pitch_with_voicing(self, wav16: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """The last 1120 + 160 m samples at 16 kHz -> (F0 [m], voicing [m]) of m new frames."""
+        """The last `_pitch_lead + 160 m` samples at 16 kHz -> (F0 [m], voicing [m]) of m new frames."""
         p = self.pitch
-        # The m newest frames the delay allows: the last one's 64 ms window runs 2 ms past the newest sample, filled by
-        # the analysis's mirror padding as in StreamingVC (Hann weight under 1% there).
-        off = 4 + self.pitch.lookahead + 3 - self.base_delay
+        # The m newest frames pitch_delay allows (base_delay - 1 when pitch runs ahead for glide="next").
+        lead_frames = wav16.shape[0] // 160 - m
+        off = lead_frames - self.pitch_delay + self.pitch.lookahead
         mel = torch.log(p.mel(wav16[None]).clamp_min(1e-5))[..., off : off + m]
         x = p.inp(self._hist("p.mel", mel, 2))
         for i, b in enumerate(p.blocks):
@@ -537,7 +631,7 @@ class FastStreamingVC:
         g, self.st["p.gru"] = p.gru(x, self.st.get("p.gru"))
         sal = torch.sigmoid(p.head(torch.cat([x, g], dim=-1)))
         if self.octave_guard:
-            spec = _subharm_spectra(wav16, m, self.base_delay)
+            spec = _subharm_spectra(wav16, m, self.pitch_delay)
             f0, v = self._octave_guard(p, sal, spec)
         else:
             f0, v = p.decode_with_voicing(sal)
@@ -713,7 +807,19 @@ class FastStreamingVC:
 
     # ---- rough-moment repair (ADR 0005) -----------------------------------
 
-    def _rough_repair(self, buf, raw_f0, m: int, D: int, tn, v, loud):
+    def _rough_repair(
+        self,
+        buf,
+        raw_f0,
+        m: int,
+        D: int,
+        tn,
+        v,
+        loud,
+        next_f0: torch.Tensor | None = None,
+        next_v: torch.Tensor | None = None,
+        end_limit: torch.Tensor | None = None,
+    ):
         """This block's frames with rough moments repaired: a voiced frame that is rough, or next to a rough one,
         takes the tone and voicing of the last clean frame (an anchor: voiced, periodicity >= CLEAN_FROM,
         no rough neighbour) when that is at most REPAIR_BACK frames old. Rough is measured on the input audio around
@@ -726,18 +832,20 @@ class FastStreamingVC:
         n = buf.shape[0]
         k = torch.arange(m + 1, device=buf.device, dtype=torch.float32)
         centres = n - (D + m - k) * FRAME + FRAME // 2  # frames first .. first + m (the one after: a neighbour)
-        f0n = torch.cat([raw_f0, raw_f0[-1:]])
-        per = periodicity_frames(buf, centres, f0n)
+        f0n = torch.cat([raw_f0, raw_f0[-1:] if next_f0 is None else next_f0])
+        shift_start = self.parallel_clean if end_limit is not None else None
+        per = periodicity_frames(buf, centres, f0n, end_limit=end_limit, shift_start=shift_start)
         voiced = f0n > 0
-        # The frame after the block has no pitch yet (it borrows the last frame's): where its level falls more than
-        # 6 dB below that frame's, the voice is ending there, not turning rough.
-        tail = buf[int(n - D * FRAME) : int(n - (D - 1) * FRAME)]
-        last = buf[int(n - (D + 1) * FRAME) : int(n - D * FRAME)]
-        ending = tail.pow(2).mean() < 0.25 * last.pow(2).mean()
-        voiced = torch.cat([voiced[:m], voiced[m:] & ~ending])
+        if next_f0 is None:
+            # The frame after the block has no pitch yet (it borrows the last frame's): where its level falls more than
+            # 6 dB below that frame's, the voice is ending there, not turning rough.
+            tail = buf[int(n - D * FRAME) : int(n - (D - 1) * FRAME)]
+            last = buf[int(n - (D + 1) * FRAME) : int(n - D * FRAME)]
+            ending = tail.pow(2).mean() < 0.25 * last.pow(2).mean()
+            voiced = torch.cat([voiced[:m], voiced[m:] & ~ending])
         rough = voiced & (per < ROUGH_BELOW)
         if ROUGH_TREBLE_DB < float("inf"):  # z, v, zh, th: hiss, not roughness
-            rough = rough & (treble_ratio_frames(buf, centres) < ROUGH_TREBLE_DB)
+            rough = rough & (treble_ratio_frames(buf, centres, end_limit=end_limit) < ROUGH_TREBLE_DB)
         prev = torch.cat([rough_prev > 0, rough[: m - 1]])
         target = voiced[:m] & (prev | rough[:m] | rough[1:])
         anchor = voiced[:m] & ~target & (per[:m] >= CLEAN_FROM)
@@ -756,7 +864,14 @@ class FastStreamingVC:
                 t_a = torch.where(a, tn[j].to(t_a.dtype), t_a)
             age = torch.where(a, torch.zeros_like(age), age + 1)
         self.rp = (t_a, v_a, l_a, age, rough[m - 1 : m].to(rough_prev.dtype))
-        return (torch.stack(t_out) if tn is not None else None), torch.stack(v_out)
+        tn_res = torch.stack(t_out) if tn is not None else None
+        v_res = torch.stack(v_out)
+        if next_v is not None:
+            # Provisional repaired voicing for frame first + m so glide="next" does not jump at block edges during creak.
+            ok_nxt = voiced[m] & (rough[m - 1] | rough[m]) & (age[0] < REPAIR_BACK)
+            nxt_v_res = torch.where(ok_nxt, v_a[0], next_v[0]).reshape(1)
+            return tn_res, v_res, nxt_v_res
+        return tn_res, v_res
 
     # ---- recorded graph --------------------------------------------------
 
@@ -767,16 +882,19 @@ class FastStreamingVC:
         rp = [] if self.rp is None else list(self.rp)
         og = [] if self.og is None else list(self.og)
         return [
-            self.tail, self.phase, self.prev_f0, self.smooth_state, self.curve_state, self.tone_state,
-            self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *self.steps, *(self.st[k] for k in self.keys),
+            self.tail, self.clean_tail, self.gate_tail, self.gate_last,
+            self.phase, self.prev_f0, self.smooth_state, self.curve_state, self.tone_state,
+            self.pending_raw_f0, self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *self.steps,
+            *(self.st[k] for k in self.keys),
         ]
 
     def _put(self, slots: list[torch.Tensor]) -> None:
         (
-            self.tail, self.phase, self.prev_f0, self.smooth_state, self.curve_state,
-            self.tone_state, self.pending_f0, self.pending_v,
-        ) = slots[:8]
-        i = 8
+            self.tail, self.clean_tail, self.gate_tail, self.gate_last,
+            self.phase, self.prev_f0, self.smooth_state, self.curve_state,
+            self.tone_state, self.pending_raw_f0, self.pending_f0, self.pending_v,
+        ) = slots[:12]
+        i = 12
         if self.pending_h is not None:
             self.pending_h, i = slots[i], i + 1
         if self.dec.source.aper:
@@ -792,8 +910,8 @@ class FastStreamingVC:
             self.st[k] = t
 
     def _step_in_place(self) -> torch.Tensor:
-        """One block from `self.inp`, leaving the new state in the same tensors as the old."""
-        out = self._process(self.inp)
+        """One block from `self.inp` (+ optional parallel clean/gate inputs), updating state in place."""
+        out = self._process(self.inp, self.clean_inp, self.gate_inp)
         for old, new in zip(self.static, self._slots()):
             if new is not old:  # in slot order: a slot that moved (the encoder steps) is read before it is overwritten
                 old.copy_(new)
@@ -824,6 +942,8 @@ class FastStreamingVC:
                 self._put(self.static)
                 self.snapshot, self.snapshot_frames = [t.clone() for t in self.static], self.frames
                 self.inp = torch.zeros(n, device=self.device)
+                self.clean_inp = torch.zeros(n, device=self.device)
+                self.gate_inp = torch.ones(n // FRAME, device=self.device)
                 for _ in range(2):
                     self._step_in_place()
                 self._prewarmed_n = n
@@ -881,40 +1001,89 @@ class FastStreamingVC:
         """
         if not isinstance(other, FastStreamingVC):
             return
+        same_enc = self._enc_sig == other._enc_sig and self.base_delay == other.base_delay
+        same_pitch = self._pitch_sig == other._pitch_sig
         if self.tail.shape == other.tail.shape:
             self.tail.copy_(other.tail)
+        if self.clean_tail.shape == other.clean_tail.shape:
+            self.clean_tail.copy_(other.clean_tail)
+        if self.gate_tail.shape == other.gate_tail.shape:
+            self.gate_tail.copy_(other.gate_tail)
+        self.gate_last.copy_(other.gate_last)
+        if self.clean_shift == other.clean_shift:
+            self.parallel_clean.copy_(other.parallel_clean)
+        else:
+            self.parallel_clean.zero_()
         self.phase.copy_(other.phase)
-        self.smooth_state.copy_(other.smooth_state)
-        self.curve_state.copy_(other.curve_state)
         self.tone_state.copy_(other.tone_state)
-        self.pending_v.copy_(other.pending_v)
+        if same_pitch:
+            self.smooth_state.copy_(other.smooth_state)
+            self.curve_state.copy_(other.curve_state)
+            self.pending_raw_f0.copy_(other.pending_raw_f0)
+            self.pending_v.copy_(other.pending_v)
+            if self.pitch_ahead == other.pitch_ahead or (self.pitch_ahead and not other.late):
+                self.pending_f0.copy_(other.pending_f0)
+            else:
+                self.pending_f0.zero_()
+        else:
+            self.smooth_state.zero_()
+            self.curve_state.zero_()
+            self.pending_raw_f0.zero_()
+            self.pending_f0.zero_()
+            self.pending_v.zero_()
         if self.dec.source.aper and other.dec.source.aper and self.pending_ap.shape == other.pending_ap.shape:
             self.prev_ap.copy_(other.prev_ap)
             self.pending_ap.copy_(other.pending_ap)
             if self.breath_white.shape == other.breath_white.shape:
                 self.breath_white.copy_(other.breath_white)
-        if len(self.steps) == len(other.steps) and all(a.shape == b.shape for a, b in zip(self.steps, other.steps)):
+        if same_enc and len(self.steps) == len(other.steps) and all(a.shape == b.shape for a, b in zip(self.steps, other.steps)):
             for dst, src in zip(self.steps, other.steps):
                 dst.copy_(src)
+        else:
+            for dst in self.steps:
+                dst.zero_()
         for k, dst in self.st.items():
             prefix = k[0] if isinstance(k, tuple) else k
-            if isinstance(prefix, str) and prefix.startswith(("e.", "p.")):
-                src = other.st.get(k)
-                if src is not None and src.shape == dst.shape:
-                    dst.copy_(src)
+            if isinstance(prefix, str) and prefix.startswith("e."):
+                src = other.st.get(k) if same_enc else None
+                dst.copy_(src) if (src is not None and src.shape == dst.shape) else dst.zero_()
+            elif isinstance(prefix, str) and prefix.startswith("p."):
+                src = other.st.get(k) if same_pitch else None
+                dst.copy_(src) if (src is not None and src.shape == dst.shape) else dst.zero_()
         if self.rp is not None:  # this voice's last clean frame is stale now: no repair until a fresh one (in place)
             self.rp[3].fill_(1e3)
             self.rp[4].zero_()
         if self.og is not None:  # pitch-tracker state, like the tracker's history above
-            for dst, src in zip(self.og, other.og or (None,) * 3):
+            for dst, src in zip(self.og, (other.og if same_pitch else None) or (None,) * 3):
                 dst.copy_(src) if src is not None else dst.zero_()
-        self.frames = other.frames
+        self.frames = other.frames if same_enc else 0
 
     @torch.inference_mode()
-    def process(self, block: torch.Tensor) -> torch.Tensor:
-        """[n] at 48 kHz (n a multiple of 960) -> [n], delayed by `delay` frames."""
+    def process(
+        self,
+        block: torch.Tensor,
+        clean: torch.Tensor | None = None,
+        gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """[n] at 48 kHz (n a multiple of 480 at 100 Hz, 960 at 50 Hz) -> [n], delayed by `delay` frames.
+
+        When ``clean`` (delayed by ``clean_shift`` frames, e.g. parallel RNNoise) is passed and ``clean_shift > 0``,
+        raw ``block`` feeds the content encoder, pitch tracker, and octave guard while ``clean`` feeds loudness, tone,
+        aperiodicity, rough repair, s_open, and (with optional per-frame ``gate`` in [0, 1]) pause/background-talker
+        gating — absorbing the denoiser's 20 ms delay inside the model's lookahead with zero CUDA graph recapture.
+        """
+        use_clean = clean is not None and self.clean_shift > 0
+        self.parallel_clean.fill_(1.0 if use_clean else 0.0)
         if self.graph is not None and block.shape[0] == self.graph_n:
             self.inp.copy_(block)
+            if use_clean:
+                self.clean_inp.copy_(clean)
+                if gate is not None:
+                    self.gate_inp.copy_(gate)
+                else:
+                    self.gate_inp.fill_(1.0)
+            else:
+                self.gate_inp.fill_(1.0)
             with torch.cuda.device(self.device):
                 self.graph.replay()
             self.frames += self.graph_n // FRAME
@@ -922,15 +1091,49 @@ class FastStreamingVC:
         if self.graph is not None:  # a different block length: back to running block by block
             self.graph = None
             self.reset()
-        return self._process(block)
+        return self._process(block, clean if use_clean else None, gate if use_clean else None)
 
-    def _process(self, block: torch.Tensor) -> torch.Tensor:
+    def _process(
+        self,
+        block: torch.Tensor,
+        clean: torch.Tensor | None = None,
+        gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         m = block.shape[0] // FRAME
         assert block.shape[0] == m * FRAME and m >= 1 and (self.hop100 or m % 2 == 0)
         D = self.base_delay
         buf = torch.cat([self.tail, block.to(self.device)])
         self.tail = buf[-TAIL:]
         self.frames += m
+
+        end_limit = None
+        frame_gate = nxt_gate = out_gate = None
+        if self.clean_shift > 0:
+            shift_f = self.clean_shift
+            shift_s = shift_f * FRAME
+            n_blk = block.shape[0]
+            raw_delayed = buf[-(n_blk + shift_s) : -shift_s]
+            c_blk = raw_delayed if clean is None else torch.where(self.parallel_clean > 0.5, clean.to(self.device), raw_delayed)
+            cbuf = torch.cat([self.clean_tail, c_blk])
+            self.clean_tail = cbuf[-TAIL:]
+            # Align cbuf (which ends shift_s samples earlier than buf) onto buf's exact sample indices.
+            c_aligned = torch.cat([cbuf[shift_s:], cbuf.new_zeros(shift_s)])
+            fbuf = torch.where(self.parallel_clean > 0.5, c_aligned, buf)
+            end_limit = buf.shape[0] - shift_s * self.parallel_clean
+            ones_g = buf.new_ones(m)
+            g_blk = ones_g if gate is None else torch.where(self.parallel_clean > 0.5, gate.to(self.device).clamp(0.0, 1.0), ones_g)
+            gbuf = torch.cat([self.gate_tail, g_blk])
+            self.gate_tail = gbuf[-(TAIL // FRAME) :]
+            D_c = D - shift_f
+            g_len = gbuf.shape[0]
+            frame_gate = gbuf[g_len - (D_c + m) : g_len - D_c]
+            nxt_gate = gbuf[g_len - D_c : g_len - D_c + 1]
+            out_gate = gbuf[g_len - (D_c + m + self.late) : g_len - (D_c + self.late)]
+            # 1-frame lookahead gate (already in gbuf since D_c >= 1) so the output mute opens BEFORE word onset.
+            out_gate_ahead = gbuf[g_len - (D_c + m + self.late - 1) : g_len - (D_c + self.late - 1)]
+        else:
+            fbuf = buf
+            out_gate_ahead = None
 
         wav16 = self.resample(buf[None])[0]
         if self.hop100:
@@ -976,23 +1179,47 @@ class FastStreamingVC:
                     content.append(c50_t[f // 2 - s_lo])
             content = torch.stack(content)
 
-        raw_f0, v = self._pitch_with_voicing(wav16[-(1120 + 160 * m) :], m)
-        if first < 0:  # before any real frame is final the old runtime's history is silence too
-            valid = torch.arange(first, first + m, device=raw_f0.device) >= 0
-            raw_f0 = torch.where(valid, raw_f0, torch.zeros_like(raw_f0))
-            v = torch.where(valid, v, torch.zeros_like(v))
-        f0_s, self.smooth_state = smooth_f0(raw_f0, self.smooth_state)
+        new_raw_f0, new_v = self._pitch_with_voicing(wav16[-(self._pitch_lead + 160 * m) :], m)
+        p_first = first + self.pitch_ahead
+        if p_first < 0:  # before any real frame is final the old runtime's history is silence too
+            valid = torch.arange(p_first, p_first + m, device=new_raw_f0.device) >= 0
+            new_raw_f0 = torch.where(valid, new_raw_f0, torch.zeros_like(new_raw_f0))
+            new_v = torch.where(valid, new_v, torch.zeros_like(new_v))
+        f0_s, self.smooth_state = smooth_f0(new_raw_f0, self.smooth_state)
         f0_c, self.curve_state = apply_pitch_curve(
             f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
         )
-        f0 = (
-            map_f0_tensor(f0_c, self.pmap)
-            if self.graphs
-            else map_f0(f0_c, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
-        )
-        update_pitch_meter(self.meter_f0, f0_s, f0)
+        if self.pitch_ahead:
+            # Pitch ran 1 frame ahead of base_delay: prepend the previous block's trailing frame so frames
+            # [first .. first + m - 1] AND their glide target [first + m] are ready together (zero late stall).
+            raw_f0_all = torch.cat([self.pending_raw_f0, new_raw_f0])
+            f0_c_all = torch.cat([self.pending_f0, f0_c])
+            v_all = torch.cat([self.pending_v, new_v])
+            self.pending_raw_f0, self.pending_f0, self.pending_v = new_raw_f0[-1:], f0_c[-1:], new_v[-1:]
+            f0_all = (
+                map_f0_tensor(f0_c_all, self.pmap)
+                if self.graphs
+                else map_f0(f0_c_all, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+            )
+            raw_f0, nxt_raw_f0 = raw_f0_all[:m], raw_f0_all[-1:]
+            f0, nxt_f0 = f0_all[:m], f0_all[-1:]
+            v, nxt_v = v_all[:m], v_all[-1:]
+            update_pitch_meter(self.meter_f0, f0_s, f0_all[1:])
+        else:
+            raw_f0, nxt_raw_f0 = new_raw_f0, None
+            v, nxt_v = new_v, None
+            f0 = (
+                map_f0_tensor(f0_c, self.pmap)
+                if self.graphs
+                else map_f0(f0_c, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+            )
+            nxt_f0 = None
+            self.pending_raw_f0 = new_raw_f0[-1:]
+            if not self.late:
+                self.pending_f0, self.pending_v = f0_c[-1:], new_v[-1:]
+            update_pitch_meter(self.meter_f0, f0_s, f0)
         loud = pitch_sync_loudness(
-            buf[None, buf.shape[0] - (D + m) * FRAME - PS_LOOKBACK : buf.shape[0] - D * FRAME],
+            fbuf[None, fbuf.shape[0] - (D + m) * FRAME - PS_LOOKBACK : fbuf.shape[0] - D * FRAME],
             raw_f0[None],
             prepadded=True,
         )[0]
@@ -1000,26 +1227,57 @@ class FastStreamingVC:
         g = self.dec.speaker(self.spk)
         tn = None
         if self.dec.tone is not None:  # each frame's tone is measured over it and the frame before
-            raw_tn = tone(buf[None, buf.shape[0] - (D + m + 1) * FRAME : buf.shape[0] - D * FRAME])[0, 1:]
+            raw_tn = tone(fbuf[None, fbuf.shape[0] - (D + m + 1) * FRAME : fbuf.shape[0] - D * FRAME])[0, 1:]
             tn, self.tone_state = normalize_tone(raw_tn, loud, raw_f0, self.tone_state, self.tone_ref)
         use_v = self.dec.expressive
         use_ap = bool(self.dec.source.aper)
-        ap = None
+        ap = nxt_ap = None
         if use_ap and self.dec.source.steady_breath:  # the source ignores the input's breathiness: nothing to measure
-            ap = buf.new_ones(m, self.dec.source.aper)
+            ap = fbuf.new_ones(m, self.dec.source.aper)
+            nxt_ap = fbuf.new_ones(1, self.dec.source.aper) if self.pitch_ahead else None
+        elif use_ap and self.pitch_ahead:
+            ap_all = aperiodicity(
+                fbuf[None, fbuf.shape[0] - (D + m) * FRAME - AP_LOOKBACK : fbuf.shape[0] - (D - 1) * FRAME],
+                raw_f0_all[None],
+                causal=True,
+                edges=self.dec.source.breath_edges,
+                prepadded=True,
+            )[0]
+            ap, nxt_ap = ap_all[:m], ap_all[-1:]
         elif use_ap:
             ap = aperiodicity(
-                buf[None, buf.shape[0] - (D + m) * FRAME - AP_LOOKBACK : buf.shape[0] - D * FRAME],
+                fbuf[None, fbuf.shape[0] - (D + m) * FRAME - AP_LOOKBACK : fbuf.shape[0] - D * FRAME],
                 raw_f0[None],
                 causal=True,
                 edges=self.dec.source.breath_edges,
                 prepadded=True,
             )[0]
         if self.rough_repair:
-            tn, v = self._rough_repair(buf, raw_f0, m, D, tn, v, loud)
+            if nxt_v is not None:
+                tn, v, nxt_v = self._rough_repair(
+                    fbuf, raw_f0, m, D, tn, v, loud, next_f0=nxt_raw_f0, next_v=nxt_v, end_limit=end_limit
+                )
+            else:
+                tn, v = self._rough_repair(fbuf, raw_f0, m, D, tn, v, loud, next_f0=nxt_raw_f0, end_limit=end_limit)
+        if frame_gate is not None:
+            # In parallel-clean mode, softly mute raw-pitch voicing only during RNNoise-silenced pauses (-66..-56 dB),
+            # and mute f0/voicing when the user's clean-path NoiseGate is closed (< 0.15) without double-attenuating
+            # partial gate attack ramps (loudness from gated_clean already carries the smooth NoiseGate envelope).
+            loud_mask = ((loud - (-66.0)) / 10.0).clamp(0.0, 1.0)
+            v_scale = torch.lerp(torch.ones_like(loud_mask), loud_mask, self.parallel_clean)
+            gate_open = (frame_gate / 0.15).clamp(0.0, 1.0)
+            nxt_open = (nxt_gate / 0.15).clamp(0.0, 1.0)
+            v = v * v_scale * gate_open
+            f0 = torch.where(frame_gate > 0.01, f0, torch.zeros_like(f0))
+            if nxt_v is not None:
+                nxt_v = nxt_v * nxt_open
+            if nxt_f0 is not None:
+                nxt_f0 = torch.where(nxt_gate > 0.01, nxt_f0, torch.zeros_like(nxt_f0))
         s_open = None
         if self.s_filter and any(getattr(up, "lpf_trained", None) is not None for up in self.dec.ups):
-            s_open = self._s_open(buf, raw_f0, v, m, D, use_v)
+            s_open = self._s_open(
+                fbuf, raw_f0, v, m, D, use_v, next_f0=nxt_raw_f0, next_v=nxt_v, end_limit=end_limit
+            )
         h = self._features(content, f0, loud, g, tn, v if use_v else None)
         if self.late:  # the excitation of a frame needs the next frame's pitch, so the waveform runs one frame behind
             f0_e = torch.cat([self.pending_f0, f0[:-1]])
@@ -1041,6 +1299,18 @@ class FastStreamingVC:
             held = h.new_zeros(1, h.shape[1], 1) if self.pending_h is None else self.pending_h
             h, self.pending_h = torch.cat([held, h[..., :-1]], dim=-1), h[..., -1:]
             reg = self.dec.register_vec(f0_e[None], None if v_e is None else v_e[None]) if self.dec.reg_cond is not None else None
+        elif self.pitch_ahead:
+            exc = self.dec.source(
+                f0[None],
+                self.phase,
+                nxt=nxt_f0,
+                voicing=v[None] if use_v else None,
+                nxt_v=nxt_v if use_v else None,
+                ap=None if ap is None else ap[None],
+                nxt_ap=nxt_ap if use_ap else None,
+                breath_state=self.breath_white if use_ap else None,
+            )
+            reg = self.dec.register_vec(f0[None], v[None] if use_v else None) if self.dec.reg_cond is not None else None
         else:
             exc = self.dec.source(
                 f0[None],
@@ -1056,7 +1326,15 @@ class FastStreamingVC:
         if use_ap:
             self.prev_ap = ap[-1:]
             self.breath_white = self.dec.source.last_breath_white
-        return self._generate(h, g, exc, reg=reg, s_open=s_open)
+        out = self._generate(h, g, exc, reg=reg, s_open=s_open)
+        if out_gate is not None:
+            out_open = (torch.maximum(out_gate, out_gate_ahead) / 0.15).clamp(0.0, 1.0)
+            before = torch.cat([self.gate_last, out_open[:-1]])
+            t_ramp = torch.arange(1, FRAME + 1, device=out.device, dtype=out.dtype) / FRAME
+            gate_wav = (before[:, None] + (out_open - before)[:, None] * t_ramp[None]).flatten()
+            self.gate_last = out_open[-1:]
+            out = out * gate_wav
+        return out
 
 
 def streaming(decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,

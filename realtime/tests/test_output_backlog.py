@@ -72,7 +72,7 @@ class BacklogTrimTest(unittest.TestCase):
 
     def test_a_stall_shorter_than_a_block_does_not_stay_as_delay(self):
         engine = engine_with_fifo(block_time=0.04)
-        engine.latest_infer_time = 5  # a GPU with Fast replay: the 25 ms floor sets the margin
+        engine.latest_infer_time = 5  # a GPU with Fast replay: BACKLOG_MARGIN_SECONDS sets the margin
         fifo, block, period = engine.output_queue, engine.block_frame, 480
         silence = np.zeros(block, dtype=np.float32)
 
@@ -108,7 +108,7 @@ class BacklogTrimTest(unittest.TestCase):
 
     def test_margin_grows_with_slow_inference(self):
         fifo = self.engine.output_queue
-        self.engine.latest_infer_time = 80  # margin 2 x 80 ms = 160 ms instead of 25 ms
+        self.engine.latest_infer_time = 80  # margin 2 x 80 ms = 160 ms instead of BACKLOG_MARGIN_SECONDS
         fifo.write(np.zeros((int(0.15 * RATE), 1), np.float32))
         self.engine.queue_output(fifo, self.silence)
         self.assertEqual(self.engine.trimmed_frames, 0)

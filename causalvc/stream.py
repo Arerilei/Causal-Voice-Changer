@@ -10,6 +10,7 @@ just the new audio from a short history of those frames. Output trails input by
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torchaudio
@@ -381,10 +382,14 @@ class StreamingVC:
         self.dec.load_state_dict(ckpt["generator"])
         self.dec.to(device).eval()
         self.tone_ref = torch.tensor(ckpt.get("tone_ref") or REF_TONE, dtype=torch.float32, device=device)  # what the tone lift aims for
-        # glide="next" slides the excitation pitch to the following frame's value, so it runs one frame behind
+        # glide="next" slides the excitation pitch to the following frame's value; when pitch can run 1 frame ahead
+        # of base_delay (pitch_delay = base_delay - 1 >= pitch.lookahead + 1), f0[t+1] is already known (late = 0).
         self.hop100 = getattr(self.enc, "hop", 320) == 160
-        self.base_delay = (self.pitch.lookahead + PITCH_EDGE_FRAMES) if self.hop100 else DELAY
-        self.late = int(self.dec.source.glide == "next")
+        self.base_delay = max(self.enc.lookahead, self.pitch.lookahead + PITCH_EDGE_FRAMES) if self.hop100 else DELAY
+        glide_next = self.dec.source.glide == "next"
+        want_ahead = os.environ.get("CAUSALVC_PITCH_AHEAD", "1") not in ("0", "off", "false")
+        self.pitch_ahead = int(glide_next and want_ahead and (self.base_delay - 1 >= self.pitch.lookahead + 1))
+        self.late = int(glide_next and not self.pitch_ahead)
         self.delay = self.base_delay + self.dec.lookahead + self.late  # frames between the newest input and the newest output
         if self.hop100:
             assert self.enc.lookahead <= self.base_delay
@@ -472,6 +477,7 @@ class StreamingVC:
         self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
         self.tone_state = torch.cat([self.tone_ref, self.tone_ref.new_zeros(1)])
         self.meter_f0.zero_()
+        self.pending_raw_f0 = torch.zeros(1, device=d)
         self.pending_f0 = torch.zeros(1, device=d)  # newest pitch frame, whose excitation waits for the next one
         self.pending_v = torch.zeros(1, device=d)
         if self.dec.source.aper:
@@ -552,14 +558,32 @@ class StreamingVC:
                     content = torch.lerp(content, lookup(content, self.index, self.index_unit), self.rate)
         sal = torch.sigmoid(self.pitch.forward(wav16).float())  # step t is pitch frame t - lookahead
         raw_f0_all, raw_v = self.pitch.decode_with_voicing(sal)
-        raw_f0 = raw_f0_all[0, frames + self.pitch.lookahead]
-        v = raw_v[0, frames + self.pitch.lookahead]
-        f0_s, self.smooth_state = smooth_f0(raw_f0, self.smooth_state)
-        f0_c, self.curve_state = apply_pitch_curve(
-            f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
-        )
-        f0 = map_f0(f0_c, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
-        update_pitch_meter(self.meter_f0, f0_s, f0)
+        if self.pitch_ahead:
+            new_raw_f0 = raw_f0_all[0, frames + 1 + self.pitch.lookahead]
+            new_v = raw_v[0, frames + 1 + self.pitch.lookahead]
+            f0_s, self.smooth_state = smooth_f0(new_raw_f0, self.smooth_state)
+            f0_c, self.curve_state = apply_pitch_curve(
+                f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
+            )
+            rf_pair = torch.cat([self.pending_raw_f0, new_raw_f0])
+            fc_pair = torch.cat([self.pending_f0, f0_c])
+            v_pair = torch.cat([self.pending_v, new_v])
+            self.pending_raw_f0, self.pending_f0, self.pending_v = new_raw_f0[-1:], f0_c[-1:], new_v[-1:]
+            f0_pair = map_f0(fc_pair, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+            raw_f0 = rf_pair[:m]
+            f0, nxt_f0 = f0_pair[:m], f0_pair[-1:]
+            v, nxt_v = v_pair[:m], v_pair[-1:]
+            update_pitch_meter(self.meter_f0, f0_s, f0_pair[1:])
+        else:
+            raw_f0 = raw_f0_all[0, frames + self.pitch.lookahead]
+            v = raw_v[0, frames + self.pitch.lookahead]
+            f0_s, self.smooth_state = smooth_f0(raw_f0, self.smooth_state)
+            f0_c, self.curve_state = apply_pitch_curve(
+                f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
+            )
+            f0 = map_f0(f0_c, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+            nxt_f0 = nxt_v = None
+            update_pitch_meter(self.meter_f0, f0_s, f0)
         start_s = int(frames[0].item()) * FRAME - PS_LOOKBACK
         assert start_s >= 0, "StreamingVC window is too short for pitch_sync_loudness lookback"
         end_s = int(frames[-1].item() + 1) * FRAME
@@ -567,17 +591,27 @@ class StreamingVC:
 
         use_v = self.dec.expressive
         use_ap = bool(self.dec.source.aper)
-        ap = None
+        ap = nxt_ap = None
         if use_ap:
             start_ap = int(frames[0].item()) * FRAME - AP_LOOKBACK
             assert start_ap >= 0, "StreamingVC window is too short for aperiodicity lookback"
-            ap = aperiodicity(
-                self.buf[None, start_ap:end_s],
-                raw_f0[None],
-                causal=True,
-                edges=self.dec.source.breath_edges,
-                prepadded=True,
-            )[0]
+            if self.pitch_ahead:
+                ap_all = aperiodicity(
+                    self.buf[None, start_ap : end_s + FRAME],
+                    rf_pair[None],
+                    causal=True,
+                    edges=self.dec.source.breath_edges,
+                    prepadded=True,
+                )[0]
+                ap, nxt_ap = ap_all[:m], ap_all[-1:]
+            else:
+                ap = aperiodicity(
+                    self.buf[None, start_ap:end_s],
+                    raw_f0[None],
+                    causal=True,
+                    edges=self.dec.source.breath_edges,
+                    prepadded=True,
+                )[0]
         if self.late:  # excitation for the frame before each new one, now that its following pitch is known
             f0_e = torch.cat([self.pending_f0, f0[:-1]])
             v_e = torch.cat([self.pending_v, v[:-1]]) if use_v else None
@@ -595,6 +629,17 @@ class StreamingVC:
             self.pending_f0, self.pending_v = f0[-1:], v[-1:]
             if use_ap:
                 self.pending_ap = ap[-1:]
+        elif self.pitch_ahead:
+            exc = self.dec.source(
+                f0[None],
+                self.phase,
+                nxt=nxt_f0,
+                voicing=v[None] if use_v else None,
+                nxt_v=nxt_v if use_v else None,
+                ap=None if ap is None else ap[None],
+                nxt_ap=nxt_ap if use_ap else None,
+                breath_state=self.breath_white if use_ap else None,
+            )[0]
         else:
             exc = self.dec.source(
                 f0[None],
