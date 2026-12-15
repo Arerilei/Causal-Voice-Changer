@@ -75,11 +75,28 @@ ROUGH_BELOW = 0.6  # periodicity under this is rough (best self-correlation one 
 CLEAN_FROM = 0.7  # a voiced frame at or above this, and not next to a rough one, is a clean anchor
 REPAIR_BACK = 10  # frames a clean anchor stays usable
 REPAIR_GATE_DB = float(os.environ.get("CAUSALVC_ROUGH_REPAIR_GATE_DB", "0"))  # >0: no repair this far under the anchor's loudness
+REPAIR_V_LO = 0.22  # raw voicing below this gets zero repair weight (prevents boosting near-unvoiced / bogus-pitch spikes)
+REPAIR_V_HI = 0.52  # raw voicing at or above this gets full repair weight (smoothstep ramp in between; zero endpoint kink)
+REPAIR_FLAP_DB = 5.0  # nearest-cycle loudness step (dB) marking a fast voiced consonant flap/stop transient (not creak)
+REPAIR_FLAP_LOUD_DB = 1.5  # minimum 2-cycle loudness step (dB) confirming a flap so alternating-pulse creak is still repaired
 #: A voiced frame whose 3-8 kHz level comes within this many dB of its 100-1000 Hz level is a voiced fricative (z, v,
 #: zh, th): its hiss breaks the periodicity, but that is the consonant, not roughness. Such a frame is never rough.
 #: CAUSALVC_ROUGH_TREBLE_DB overrides it ("off": repaired like any rough frame).
 _env_treble = os.environ.get("CAUSALVC_ROUGH_TREBLE_DB", "-12")
 ROUGH_TREBLE_DB = float("inf") if _env_treble.lower() in ("off", "inf") else float(_env_treble)
+
+
+def _repair_weight(v: torch.Tensor, ok: torch.Tensor) -> torch.Tensor:
+    """Smoothstep voicing-confidence weight in [0, 1] for rough-moment repair: 0 below REPAIR_V_LO, 1 from REPAIR_V_HI."""
+    vf = v.float()
+    if REPAIR_V_HI > REPAIR_V_LO:
+        u = ((vf - REPAIR_V_LO) / (REPAIR_V_HI - REPAIR_V_LO)).clamp(0.0, 1.0)
+        w = u * u * (3.0 - 2.0 * u)
+    elif REPAIR_V_LO > 0.0:
+        w = (vf >= REPAIR_V_LO).float()
+    else:
+        w = torch.ones_like(vf)
+    return torch.where(ok, w, torch.zeros_like(w))
 _P_LAGS = 21  # lags 0.95..1.05 periods
 _P_SPAN = 3072  # 48 kHz samples compared per lag: 3 periods at 50 Hz = 2880 (+ margin)
 _p_cache: dict = {}
@@ -493,7 +510,7 @@ class FastStreamingVC:
         else:
             self.prev_ap = self.pending_ap = self.breath_white = None
         self.s_align: dict = {}  # "s" filter: delay of the trained filter against the tighter one, per pair
-        self.rp = None  # rough-moment repair: the last clean frame's tone, voicing, loudness; frames since; previous rough
+        self.rp = None  # rough-moment repair: anchor (tone, voicing, loudness), age, state flag (0/1/2), prev loud_fast, prev loud
         self.og = None  # octave guard: the last frame's pitch and salience bin (0 unvoiced); guarded frames in a row
         self.frames = 0  # 100 Hz frames of input received so far
 
@@ -712,6 +729,7 @@ class FastStreamingVC:
         g: torch.Tensor,
         tn: torch.Tensor | None = None,
         voicing: torch.Tensor | None = None,
+        loud_fast: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """content [m, 768], f0 [m], loud [m] for the new frames -> hidden [1, D, m]."""
         d = self.dec
@@ -734,7 +752,18 @@ class FastStreamingVC:
         # as Decoder.features does for smooth_in "g", with the frame before this block from the last one; at
         # strength 0 (switched off) it leaves x exactly as it is
         hz, fz, lz = self._hist("d.g", x, 1), self._hist("d.gf", f0[None].float(), 1), self._hist("d.gl", loud[None].float(), 1)
-        x = gate_hidden(x, f0[None], loud[None], prev=(hz[..., :1], fz[:, :1], lz[:, :1]), alpha=self.hidden_gate)
+        if loud_fast is not None:
+            lfz = self._hist("d.glf", loud_fast[None].float(), 1)
+            x = gate_hidden(
+                x,
+                f0[None],
+                loud[None],
+                prev=(hz[..., :1], fz[:, :1], lz[:, :1], lfz[:, :1]),
+                alpha=self.hidden_gate,
+                loud_fast=loud_fast[None],
+            )
+        else:
+            x = gate_hidden(x, f0[None], loud[None], prev=(hz[..., :1], fz[:, :1], lz[:, :1]), alpha=self.hidden_gate)
         return x
 
     def _run_mrf_block(self, i: int, j: int, r, x: torch.Tensor) -> torch.Tensor:
@@ -864,16 +893,23 @@ class FastStreamingVC:
         next_f0: torch.Tensor | None = None,
         next_v: torch.Tensor | None = None,
         end_limit: torch.Tensor | None = None,
+        loud_fast: torch.Tensor | None = None,
+        next_loud: torch.Tensor | None = None,
+        next_loud_fast: torch.Tensor | None = None,
     ):
         """This block's frames with rough moments repaired: a voiced frame that is rough, or next to a rough one,
-        takes the tone and voicing of the last clean frame (an anchor: voiced, periodicity >= CLEAN_FROM,
-        no rough neighbour) when that is at most REPAIR_BACK frames old. Rough is measured on the input audio around
-        each frame and the next one, which the stream already holds. State is kept in place (recorded graphs)."""
+        blends toward the tone and voicing of the last clean frame (an anchor: voiced, periodicity >= CLEAN_FROM,
+        confident voicing, no rough or flap neighbour) when that is at most REPAIR_BACK frames old. Blend strength
+        ramps via smoothstep over raw voicing (REPAIR_V_LO..REPAIR_V_HI) so near-unvoiced / bogus-pitch glottal spikes
+        are never slammed to full voicing, and sharp voiced flaps (nearest-cycle step >= REPAIR_FLAP_DB confirmed by
+        2-cycle step >= REPAIR_FLAP_LOUD_DB) neither trigger repair nor pollute anchors. State is kept in place
+        (recorded graphs)."""
         if self.rp is None:
             z = raw_f0.new_zeros(1)
             t = raw_f0.new_zeros(2)
-            self.rp = (t, z.clone(), z.clone(), z + 1e3, z.clone())  # tone, voicing, loudness, age, rough
-        t_a, v_a, l_a, age, rough_prev = self.rp
+            # tone, voicing, loudness, age, prev_flag (0=clean, 1=flap, 2=rough), loud_fast_prev, loud_prev
+            self.rp = (t, z.clone(), z.clone(), z + 1e3, z.clone(), z - 100.0, z - 100.0)
+        t_a, v_a, l_a, age, rough_prev, ln_prev, lps_prev = self.rp
         n = buf.shape[0]
         k = torch.arange(m + 1, device=buf.device, dtype=torch.float32)
         centres = n - (D + m - k) * FRAME + FRAME // 2  # frames first .. first + m (the one after: a neighbour)
@@ -891,30 +927,59 @@ class FastStreamingVC:
         rough = voiced & (per < ROUGH_BELOW)
         if ROUGH_TREBLE_DB < float("inf"):  # z, v, zh, th: hiss, not roughness
             rough = rough & (treble_ratio_frames(buf, centres, end_limit=end_limit) < ROUGH_TREBLE_DB)
-        prev = torch.cat([rough_prev > 0, rough[: m - 1]])
-        target = voiced[:m] & (prev | rough[:m] | rough[1:])
-        anchor = voiced[:m] & ~target & (per[:m] >= CLEAN_FROM)
+        ln = loud if loud_fast is None else loud_fast
+        ln_p = torch.cat([ln_prev.to(ln.dtype), ln[:-1]])
+        lps_p = torch.cat([lps_prev.to(loud.dtype), loud[:-1]])
+        d_fast = (ln.float() - ln_p.float()).abs()
+        d_loud = (loud.float() - lps_p.float()).abs()
+        is_flap = (d_fast >= REPAIR_FLAP_DB) & (d_loud >= REPAIR_FLAP_LOUD_DB)
+        if next_loud_fast is not None:
+            d_fast_m = (next_loud_fast.float() - ln[-1:].float()).abs()
+            lps_m = next_loud if next_loud is not None else next_loud_fast
+            d_loud_m = (lps_m.float() - loud[-1:].float()).abs()
+            is_flap_m = (d_fast_m >= REPAIR_FLAP_DB) & (d_loud_m >= REPAIR_FLAP_LOUD_DB)
+        else:
+            is_flap_m = torch.zeros_like(rough[m:])
+        # Flaps veto repair AND block adjacent frames from anchoring (tone() spans two frames via a 20 ms Hann window).
+        flap = torch.cat([is_flap, is_flap_m])
+        bad = rough | flap
+        rough_trig = rough & ~flap
+        prev = torch.cat([rough_prev > 1.5, rough_trig[: m - 1]])
+        prev_bad = torch.cat([rough_prev > 0.5, bad[: m - 1]])
+        target = voiced[:m] & (prev | rough_trig[:m] | rough_trig[1:]) & ~is_flap
+        anchor = (
+            voiced[:m]
+            & ~(prev_bad | bad[:m] | bad[1:])
+            & (per[:m] >= CLEAN_FROM)
+            & (v[:m].float() >= REPAIR_V_HI)
+        )
         t_out, v_out = [], []
         for j in range(m):
             ok = target[j] & (age[0] < REPAIR_BACK)
             if REPAIR_GATE_DB > 0:
                 ok = ok & (loud[j] >= l_a[0] - REPAIR_GATE_DB)
-            v_out.append(torch.where(ok, v_a[0], v[j]))
+            w = _repair_weight(v[j], ok)
+            v_out.append(torch.lerp(v[j], v_a[0].to(v.dtype), w.to(v.dtype)))
             if tn is not None:
-                t_out.append(torch.where(ok, t_a.to(tn.dtype), tn[j]))
+                t_out.append(torch.lerp(tn[j], t_a.to(tn.dtype), w.to(tn.dtype)))
             a = anchor[j]
             v_a = torch.where(a, v[j].reshape(1).to(v_a.dtype), v_a)
             l_a = torch.where(a, loud[j].reshape(1).to(l_a.dtype), l_a)
             if tn is not None:
                 t_a = torch.where(a, tn[j].to(t_a.dtype), t_a)
             age = torch.where(a, torch.zeros_like(age), age + 1)
-        self.rp = (t_a, v_a, l_a, age, rough[m - 1 : m].to(rough_prev.dtype))
+        state_flag = (bad[m - 1 : m].float() + rough_trig[m - 1 : m].float()).to(rough_prev.dtype)
+        self.rp = (t_a, v_a, l_a, age, state_flag, ln[m - 1 : m].to(ln_prev.dtype), loud[m - 1 : m].to(lps_prev.dtype))
         tn_res = torch.stack(t_out) if tn is not None else None
         v_res = torch.stack(v_out)
         if next_v is not None:
             # Provisional repaired voicing for frame first + m so glide="next" does not jump at block edges during creak.
-            ok_nxt = voiced[m] & (rough[m - 1] | rough[m]) & (age[0] < REPAIR_BACK)
-            nxt_v_res = torch.where(ok_nxt, v_a[0], next_v[0]).reshape(1)
+            ok_nxt = voiced[m] & (rough_trig[m - 1] | rough_trig[m]) & (~is_flap_m[0]) & (age[0] < REPAIR_BACK)
+            if REPAIR_GATE_DB > 0:
+                l_nxt = loud[m - 1] if next_loud is None else next_loud[0]
+                ok_nxt = ok_nxt & (l_nxt >= l_a[0] - REPAIR_GATE_DB)
+            wn = _repair_weight(next_v[0], ok_nxt)
+            nxt_v_res = torch.lerp(next_v[0], v_a[0].to(next_v.dtype), wn.to(next_v.dtype)).reshape(1)
             return tn_res, v_res, nxt_v_res
         return tn_res, v_res
 
@@ -1129,6 +1194,12 @@ class FastStreamingVC:
         if self.rp is not None:  # this voice's last clean frame is stale now: no repair until a fresh one (in place)
             self.rp[3].fill_(1e3)
             self.rp[4].zero_()
+            if other.rp is not None:
+                self.rp[5].copy_(other.rp[5])
+                self.rp[6].copy_(other.rp[6])
+            else:
+                self.rp[5].fill_(-100.0)
+                self.rp[6].fill_(-100.0)
         if self.og is not None:  # pitch-tracker state, like the tracker's history above
             for dst, src in zip(self.og, (other.og if same_pitch else None) or (None,) * 3):
                 dst.copy_(src) if src is not None else dst.zero_()
@@ -1264,11 +1335,20 @@ class FastStreamingVC:
             if not self.late:
                 self.pending_f0, self.pending_v = f0_c[-1:], new_v[-1:]
             update_pitch_meter(self.meter_f0, f0_s, f0)
-        loud = pitch_sync_loudness(
-            fbuf[None, fbuf.shape[0] - (D + m) * FRAME - PS_LOOKBACK : fbuf.shape[0] - D * FRAME],
-            raw_f0[None],
-            prepadded=True,
-        )[0]
+        if D >= 1:
+            # Include frame first + m (always inside valid clean audio when clean_shift > 0 since D >= 3) so rough
+            # repair has exact lookahead loudness for both pitch_ahead=1 and pitch_ahead=0 (block-size invariant).
+            f0_ext = raw_f0_all if self.pitch_ahead else torch.cat([raw_f0, raw_f0[-1:]])
+            l_slice = fbuf[None, fbuf.shape[0] - (D + m) * FRAME - PS_LOOKBACK : fbuf.shape[0] - (D - 1) * FRAME]
+            loud_all = pitch_sync_loudness(l_slice, f0_ext[None], prepadded=True)[0]
+            loud_fast_all = pitch_sync_loudness(l_slice, f0_ext[None], prepadded=True, nearest=True)[0]
+            loud, nxt_loud = loud_all[:m], loud_all[-1:]
+            loud_fast, nxt_loud_fast = loud_fast_all[:m], loud_fast_all[-1:]
+        else:
+            l_slice = fbuf[None, fbuf.shape[0] - (D + m) * FRAME - PS_LOOKBACK : fbuf.shape[0] - D * FRAME]
+            loud = pitch_sync_loudness(l_slice, raw_f0[None], prepadded=True)[0]
+            loud_fast = pitch_sync_loudness(l_slice, raw_f0[None], prepadded=True, nearest=True)[0]
+            nxt_loud = nxt_loud_fast = None
 
         tn = None
         if self.dec.tone is not None:  # each frame's tone is measured over it and the frame before
@@ -1298,12 +1378,25 @@ class FastStreamingVC:
                 prepadded=True,
             )[0]
         if self.rough_repair:
+            rr_res = self._rough_repair(
+                fbuf,
+                raw_f0,
+                m,
+                D,
+                tn,
+                v,
+                loud,
+                next_f0=nxt_raw_f0,
+                next_v=nxt_v,
+                end_limit=end_limit,
+                loud_fast=loud_fast,
+                next_loud=nxt_loud,
+                next_loud_fast=nxt_loud_fast,
+            )
             if nxt_v is not None:
-                tn, v, nxt_v = self._rough_repair(
-                    fbuf, raw_f0, m, D, tn, v, loud, next_f0=nxt_raw_f0, next_v=nxt_v, end_limit=end_limit
-                )
+                tn, v, nxt_v = rr_res
             else:
-                tn, v = self._rough_repair(fbuf, raw_f0, m, D, tn, v, loud, next_f0=nxt_raw_f0, end_limit=end_limit)
+                tn, v = rr_res
         if frame_gate is not None:
             # In parallel-clean mode, softly mute raw-pitch voicing only during RNNoise-silenced pauses (-66..-56 dB),
             # and mute f0/voicing when the user's clean-path NoiseGate is closed (< 0.15) without double-attenuating
@@ -1368,7 +1461,7 @@ class FastStreamingVC:
         if use_ap:
             self.prev_ap = ap[-1:]
             self.breath_white = self.dec.source.last_breath_white
-        return f0, loud, tn, v, use_v, s_open, exc, reg
+        return f0, loud, loud_fast, tn, v, use_v, s_open, exc, reg
 
     def _process(
         self,
@@ -1424,7 +1517,7 @@ class FastStreamingVC:
             ev_fork.record(s0)
             s1.wait_event(ev_fork)
             with torch.cuda.stream(s1):
-                f0, loud, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
+                f0, loud, loud_fast, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
                     wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate
                 )
                 ev_join.record(s1)
@@ -1432,10 +1525,10 @@ class FastStreamingVC:
             s0.wait_event(ev_join)
         else:
             content = self._content_frames(wav16, m, D, first)
-            f0, loud, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
+            f0, loud, loud_fast, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
                 wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate
             )
-        h = self._features(content, f0, loud, g, tn, v if use_v else None)
+        h = self._features(content, f0, loud, g, tn, v if use_v else None, loud_fast=loud_fast)
         if self.late:
             held = h.new_zeros(1, h.shape[1], 1) if self.pending_h is None else self.pending_h
             h, self.pending_h = torch.cat([held, h[..., :-1]], dim=-1), h[..., -1:]

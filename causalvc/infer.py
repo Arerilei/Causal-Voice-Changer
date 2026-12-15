@@ -122,6 +122,7 @@ class CausalVC:
         # the input's own pitch, before any shift
         breath = aperiodicity(x, f0, causal=self.dec.causal_aper, edges=self.dec.source.breath_edges) if self.dec.source.aper else None
         loud = pitch_sync_loudness(x[:, : n_fr * FRAME], f0)
+        loud_fast = pitch_sync_loudness(x[:, : n_fr * FRAME], f0, nearest=True)
         tn = normalize_tone(tone(x)[0, :n_fr], loud[0], f0[0], ref=None if self.tone_ref is None else torch.tensor(self.tone_ref, dtype=torch.float32, device=x.device))[0][None] if self.dec.tone is not None else None
         # the input's envelope relative to its own running mean, as a stream measures it (before any pitch shift)
         env = relative_env(envelope(x)[0, :n_fr], f0[0], loud[0])[0][None] if self.dec.rel_env is not None else None
@@ -136,7 +137,7 @@ class CausalVC:
         )[None]
         enc_hz = 100 if getattr(self.enc, "hop", 320) == 160 else 50
         v_in = voicing if self.dec.expressive else None
-        h, g = self.dec.features(content, f0, loud, spk, tone=tn, content_hz=enc_hz, voicing=v_in, env=env)
+        h, g = self.dec.features(content, f0, loud, spk, tone=tn, content_hz=enc_hz, voicing=v_in, env=env, loud_fast=loud_fast)
         if self.hsmooth:
             k = self.hsmooth
             h = torch.nn.functional.avg_pool1d(torch.nn.functional.pad(h, (k, k), mode="replicate"), 2 * k + 1, 1)

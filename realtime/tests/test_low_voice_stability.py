@@ -78,6 +78,42 @@ class LoudnessStabilityAndClarityTest(unittest.TestCase):
         self.assertLess(db_flap[9].item(), -27.2)  # full consonant dip preserved!
         self.assertAlmostEqual(db_flap[11].item(), -20.0, delta=0.25)  # immediate vowel recovery, no 80 ms lag!
 
+    def test_nearest_cycle_loudness_stays_beat_free_while_catching_15ms_flaps_at_115_130hz(self):
+        t = torch.arange(SR) / SR
+        # Still whole glottal cycles: zero strobe across 1-cycle (<150 Hz) and 2+ cycle (150-230 Hz) regimes.
+        for f0 in (76.0, 82.0, 110.0, 150.0, 160.0, 230.0):
+            phase = (f0 * t) % 1.0
+            pulses = torch.exp(-phase * 5.5) * torch.sin(2 * math.pi * (8.0 * f0) * t)
+            pulses = pulses / pulses.pow(2).mean().sqrt() * (10 ** (-22.0 / 20.0))
+            nr = dec_model.pitch_sync_loudness(pulses[None], torch.full((1, 100), f0), nearest=True)[0]
+            self.assertLess((nr[8:] - nr[7:-1]).abs().max().item(), 0.15, f"{f0} Hz")
+            self.assertAlmostEqual(nr[8:].median().item(), -22.0, delta=0.5)
+
+        # At 115-130 Hz, default 2-cycle ceil loudness smears a 15 ms -12 dB flap under 3.5 dB on frame 8;
+        # nearest-cycle (1 exact cycle = 7.7-8.7 ms) captures the full dip across every 0..9 ms start phase.
+        for f0 in (115.0, 130.0):
+            sig = sum(torch.sin(2 * math.pi * f0 * k * t[: 20 * FRAME]) / k for k in range(1, 10))
+            sig = sig / sig.pow(2).mean().sqrt() * (10 ** (-20.0 / 20.0))
+            ff = torch.full((1, 20), f0)
+            for off_ms in range(10):
+                s0 = int((80 + off_ms) * SR / 1000)
+                s1 = s0 + int(15 * SR / 1000)
+                gain = torch.ones(20 * FRAME)
+                gain[s0:s1] = 10 ** (-12.0 / 20.0)
+                fw = (sig * gain)[None]
+                ce = dec_model.pitch_sync_loudness(fw, ff, nearest=False)[0]
+                nr = dec_model.pitch_sync_loudness(fw, ff, nearest=True)[0]
+                if off_ms == 0:
+                    self.assertGreater(ce[8].item() - ce[7].item(), -3.5, f"ceil should smear at {f0} Hz")
+                    self.assertAlmostEqual(nr[7].item(), -20.0, delta=0.25)
+                    self.assertLess(nr[8].item() - nr[7].item(), -10.0, f"{f0} Hz onset")
+                    self.assertAlmostEqual(nr[10].item(), -20.0, delta=0.25, msg=f"{f0} Hz recovery")
+                # Across every start phase 0..9 ms, nearest-cycle dips > 5 dB and triggers a 2-cycle-confirmed flap step.
+                d_nr = (nr[8:12] - nr[7:11]).abs()
+                d_ce = (ce[8:12] - ce[7:11]).abs()
+                self.assertLess(nr[8:11].min().item() - nr[7].item(), -5.0, f"{f0} Hz off={off_ms}ms")
+                self.assertTrue(((d_nr >= 5.0) & (d_ce >= 1.5)).any(), f"{f0} Hz off={off_ms}ms")
+
 
 class SmoothF0AndToneTest(unittest.TestCase):
     def test_smooth_f0_damps_low_voice_jitter_without_lagging_glides_or_higher_pitches(self):
