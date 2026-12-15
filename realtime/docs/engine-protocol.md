@@ -116,7 +116,7 @@ translate by `code`.
 | `output_gain_db` / `monitor_gain_db` | number | live, per voice |
 | `noise_gate_db` | number | live, global (−60 = off) |
 | `pitch` | number (semitones) | live, per voice |
-| `formant_shift` | number (semitones, −4 to +4; default 0 = off): shifts vocal-tract formants on the output without changing pitch (adds 15 ms delay when non-zero, 0 ms when 0) | live, per voice |
+| `formant_shift` | number (semitones, −4 to +4; default 0 = off): shifts vocal-tract formants on the output without changing pitch (adds 5 ms delay when non-zero, 0 ms when 0) | live, per voice |
 | `pitch_offset_hz` | number (Hz, −300 to 300) added to the shifted pitch of voiced frames | live, per voice |
 | `pitch_floor_hz` | number (Hz, 0–500; 0 = none): output pitch below it keeps only `pitch_floor_keep` of its drop | live, per voice |
 | `pitch_floor_keep` | number 0–1 (default 0.25): share of the drop below the floor kept, in semitones | live, per voice |

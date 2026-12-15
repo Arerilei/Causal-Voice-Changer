@@ -49,7 +49,7 @@ static class S
     public const string Pitch = "Pitch (semitones)";
     public const string PitchDetail = "How far to shift your voice: +12 is one octave up.";
     public const string FormantShift = "Formant (semitones)";
-    public const string FormantShiftDetail = "Shifts the vocal-tract resonance of the output without changing pitch: higher sounds brighter or smaller, lower sounds deeper or fuller. 0 is off (adds 15 ms delay when active).";
+    public const string FormantShiftDetail = "Shifts the vocal-tract resonance of the output without changing pitch: higher sounds brighter or smaller, lower sounds deeper or fuller. 0 is off (adds 5 ms delay when active).";
     public const string PitchAdvanced = "Pitch shaping";
     public static string PitchAdvancedDetail(string curve, string floor, string ceiling) => $"Curve: {curve} · floor: {floor} · ceiling: {ceiling}";
     public const string PitchAdvancedShow = "Show";
