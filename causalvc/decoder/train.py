@@ -817,6 +817,8 @@ def main(on_save=None) -> None:
     ap.add_argument("--aa-ups-taps", type=int, default=0, help="with --aa-ups-keep-hz: the length of each widened upsampler's "
                     "filter (0: the default 48-64 taps; 128 gives a sharp edge, e.g. 4800 is below -50 dB from 5.2 kHz)")
     ap.add_argument("--seed", type=int, default=None, help="optional RNG seed for deterministic crop order in controlled A/B runs")
+    ap.add_argument("--up0-box", type=int, default=0, help="a moving average over this many samples on the first "
+                    "upsampler's output (10 at a 10x upsampler nulls its 100 Hz checkerboard; 0: none)")
     ap.add_argument("--soft-act", type=float, default=0.0, help="smooth C^inf LeakyReLU sharpness beta (e.g. 2.0): strictly monotonic "
                     "(no periodic overtones), native PyTorch/cuDNN on Windows, and weight-compatible with v4")
     ap.add_argument("--aper", action="store_true", help="experimental: breath-noise channels per band, as noisy as the input is there "
@@ -941,6 +943,7 @@ def main(on_save=None) -> None:
         **(({"aa_ups_min_hz": args.aa_ups_min_hz}) if args.aa_ups_min_hz else {}),
         **(({"aa_ups_keep_hz": args.aa_ups_keep_hz}) if args.aa_ups_keep_hz else {}),
         **(({"aa_ups_taps": args.aa_ups_taps}) if args.aa_ups_taps else {}),
+        **(({"up0_box": args.up0_box}) if args.up0_box else {}),
         **(({"vocoder": "spec", "spec_ch": args.spec_ch, "spec_blocks": args.spec_blocks, "spec_sr": args.spec_sr,
                 **({"spec_lifter_ms": args.spec_lifter_ms} if args.spec_lifter_ms else {}),
                 **({"spec_minphase_ms": args.spec_minphase_ms} if args.spec_minphase_ms else {}),

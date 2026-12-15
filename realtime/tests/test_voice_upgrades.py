@@ -59,6 +59,24 @@ class StatusTest(unittest.TestCase):
                                             tone_ref=[-20.0, -9.0], build=upgrades.build_record()))
         self.assertEqual(extras["level"], "none")
 
+    def test_a_v45_voice_built_without_the_first_upsampler_smoothing_is_asked_to_rebuild(self):
+        v45 = {**CURRENT, "antialias": True, "aa_filter": 2, "aa_ups_only": True, "aa_ups_keep_hz": 5300}
+        old = upgrades.status(self.voice("Old", cfg=v45, tone_ref=[-20.0, -9.0], build=upgrades.build_record()))
+        self.assertEqual((old["level"], [i["id"] for i in old["items"]]), ("rebuild", ["less_grain"]))
+        for name, cfg in (("New", {**v45, "up0_box": 10}), ("V5", {**v45, "snake": True}), ("V5silu", {**v45, "silu": True}),
+                          ("V4", {**CURRENT, "antialias": True, "aa_filter": 2}), ("Spec", {**v45, "vocoder": "spec"})):
+            s = upgrades.status(self.voice(name, cfg=cfg, tone_ref=[-20.0, -9.0], build=upgrades.build_record()))
+            self.assertEqual(s["level"], "none", name)
+        a = voice_files.write_cvc(self.root / "A.cvc", "A", "A", decoder_bytes(cfg=v45))
+        b = voice_files.write_cvc(self.root / "B.cvc", "B", "B", decoder_bytes(cfg={**v45, "up0_box": 10}))
+        with self.assertRaises(voice_merge.MergeError):  # weights trained with and without it don't average
+            voice_merge.merge([(a, 1.0), (b, 1.0)], self.root / "AB.cvc", "AB")
+        c = voice_files.write_cvc(self.root / "C.cvc", "C", "C", decoder_bytes(cfg={**v45, "up0_box": 10}))
+        both = voice_merge.merge([(b, 1.0), (c, 1.0)], self.root / "BC.cvc", "BC")  # two new ones merge
+        self.assertNotIn("less_grain", [i["id"] for i in upgrades.status(both)["items"]])
+        merged_old = voice_merge.merge([(a, 1.0), (a, 1.0)], self.root / "AA.cvc", "AA")
+        self.assertNotIn("less_grain", [i["id"] for i in upgrades.status(merged_old)["items"]])  # nothing to rebuild
+
     def test_rebuild_entries_show_on_voices_made_before_them_only(self):
         entry = {"id": "new_base", "recipe": 2, "en": "Steadier brightness", "ja": "明るさが安定"}
         old = self.voice("Old", build={"recipe": 1}, tone_ref=[-20.0, -9.0])

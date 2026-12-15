@@ -59,6 +59,13 @@ class CausalLPF(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.conv1d(x, self.weight.to(x.dtype), padding=self.pad, groups=self.channels)[..., : x.shape[-1]]
 
+    @classmethod
+    def moving_average(cls, channels: int, taps: int) -> "CausalLPF":
+        """A causal moving average over `taps` samples: nulls at every multiple of rate / taps."""
+        f = cls(channels, 0.5, taps=taps)
+        f.weight.fill_(1.0 / taps)
+        return f
+
 
 def _snake_fwd_eager(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     wd = torch.float64 if x.dtype == torch.float64 else torch.float32
@@ -877,6 +884,7 @@ class Decoder(nn.Module):
         aa_ups_min_hz: int = 0,
         aa_ups_keep_hz: int = 0,
         aa_ups_taps: int = 0,
+        up0_box: int = 0,
         vocoder: str = "hifigan",
         spec_ch: int = 64,
         spec_blocks: int = 8,
@@ -912,6 +920,8 @@ class Decoder(nn.Module):
         # With aa_ups_keep_hz: the length of the filter on each upsampler that keep widens (0: the default 48-64 taps).
         # 128 gives a sharp edge: 4800 passes 4.5 kHz whole and is below -50 dB from 5.2 kHz (ADR 0002).
         self.aa_ups_taps = int(aa_ups_taps)
+        self.up0_box = int(up0_box)
+        assert self.up0_box >= 0 and (not self.up0_box or vocoder == "hifigan"), "up0_box needs the hifigan vocoder"
         assert self.aa_ups_taps >= 0 and (not self.aa_ups_taps or self.aa_ups_keep_hz), "aa_ups_taps needs aa_ups_keep_hz"
         assert not self.aa_ups_only or (self.antialias and self.aa_filter == 2), "--aa-ups-only needs --antialias --aa-filter 2"
         assert self.aa_res_min_hz >= 0 and (not self.aa_res_min_hz or (self.antialias and self.aa_filter == 2)), (
@@ -1027,6 +1037,13 @@ class Decoder(nn.Module):
                     # Each output step sees only the excitation of its own hop.
                     self.src.append(nn.Conv1d(self.source.n_in, ch, remaining, remaining))
                 self.res.append(nn.ModuleList(ResBlock(ch, k, antialias=aa_res, snake=self.snake, strong=aa_filter >= 2, soft_act=self.soft_act, silu=self.silu) for k in kernels))
+            # up0_box: a moving average over this many samples on the first upsampler's output. Its transposed conv
+            # turns a steady frame into a pattern repeating every hop (10 samples at 1 kHz), and the stage after it
+            # mixes that 100 Hz ripple into sidebands 100 Hz either side of each harmonic ("grain"); 10 taps null
+            # 100 Hz and its multiples. Not stored in checkpoints (rebuilt from cfg), so it loads onto any weights.
+            if self.up0_box:
+                assert not self.ups[0].linear and self.ups[0].lpf is None, "up0_box: the first upsampler already smooths"
+                self.ups[0].lpf = CausalLPF.moving_average(self.ups[0].conv.weight.shape[1], self.up0_box)
             if self.snake:
                 self.post_act: nn.Module | None = AntiAliasAct(ch, snake=True, **STRONG_AA) if (self.antialias and aa_filter >= 4) else SnakeBeta(ch)
             elif self.antialias and aa_filter >= 4:
@@ -1077,10 +1094,10 @@ class Decoder(nn.Module):
         (re)started after this. Used by the realtime app to tighten v4.5 voices' 6 -> 24 kHz filter (ADR 0002)."""
         assert self.aa_ups_keep_hz and keep_hz > 0 and taps > 0, "only for a decoder built with aa_ups_keep_hz"
         rebuilt = 0
-        for up, out_rate in zip(self.ups, self.stage_rates):
+        for idx, (up, out_rate) in enumerate(zip(self.ups, self.stage_rates)):
             keep = min(0.95, keep_hz / (out_rate / 2))
-            if up.lpf is None or up.linear or keep <= 0.95 / up.stride:
-                continue
+            if up.lpf is None or up.linear or keep <= 0.95 / up.stride or (idx == 0 and self.up0_box):
+                continue  # (up0_box's moving average is not a widened anti-alias filter)
             w = up.lpf.weight
             if getattr(up, "lpf_trained", None) is None:  # the filter it was trained with (causalvc.fast opens it on "s")
                 up.lpf_trained = up.lpf

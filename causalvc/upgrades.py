@@ -12,6 +12,7 @@ Two other kinds of entry need no recipe:
 - "older_base": a voice whose decoder was laid out differently from the current base's (an older base),
   told apart by a few architecture settings only (ARCH_KEYS), so a voice built with optional extras on the
   current base is not flagged.
+- "less_grain": a v4.5 voice built before builds smoothed its decoder's first upsampler (`stage0_ripple`).
 
 Improvements every voice gets without doing anything (runtime changes) are not listed here.
 
@@ -41,6 +42,12 @@ UPDATES = [
         "ja": "この声の録音に合わせた明るさの調整",
     },
 ]
+
+LESS_GRAIN = {
+    "id": "less_grain",
+    "en": "Less grain: a rebuild removes a faint buzz around the voice's harmonics",
+    "ja": "ざらつきの軽減。作り直すと、声の倍音に混じるかすかなノイズが抑えられます",
+}
 
 OLDER_BASE = {
     "id": "older_base",
@@ -80,6 +87,15 @@ def base_arch() -> dict | None:
     return _BASE_ARCH
 
 
+def stage0_ripple(cfg: dict) -> bool:
+    """Whether a decoder with these settings (a checkpoint's cfg or a base's args) has v4.5's first upsampler: a
+    plain transposed conv that turns each steady frame into a pattern repeating every hop, a 100 Hz ripple that
+    comes out as sidebands around every harmonic (grain). A build puts a moving average over one hop on it
+    (causalvc.build, --up0-box); v5's first upsampler interpolates instead and has no ripple; v4 is left as it was."""
+    return bool(cfg.get("aa_ups_keep_hz")) and (cfg.get("vocoder") or "hifigan") == "hifigan" \
+        and not (cfg.get("snake") or cfg.get("silu"))
+
+
 def build_record() -> dict:
     """What a new voice file records about its build (no paths: voice files travel)."""
     return {"recipe": RECIPE}
@@ -108,6 +124,8 @@ def status(path) -> dict:
     arch = base_arch()
     if arch is not None and {key: cfg.get(key) for key in ARCH_KEYS} != arch:
         items.insert(0, _text(OLDER_BASE, "rebuild"))
+    if stage0_ripple(cfg) and not cfg.get("up0_box") and not data.get("merged"):  # (a merge can't be rebuilt)
+        items.append(_text(LESS_GRAIN, "rebuild"))
     if cfg.get("tone") and not data.get("tone_ref"):
         items.append(_text(UPDATES[0], "update"))
     level = "rebuild" if any(i["kind"] == "rebuild" for i in items) else "update" if items else "none"

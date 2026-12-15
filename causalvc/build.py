@@ -56,6 +56,17 @@ def bases() -> dict[str, Path]:
     return found
 
 
+def up0_box_default(base: dict) -> int:
+    """The moving average a build puts on the decoder's first upsampler (--up0-box), from the base's args: the base's
+    own when it has one, else one hop's worth on a v4.5 base (its transposed conv leaves a 100 Hz ripple that comes
+    out as grain), else none (v5's first upsampler has no ripple; v4 is left as it was)."""
+    from causalvc.upgrades import stage0_ripple
+
+    if base.get("up0_box"):
+        return int(base["up0_box"])
+    return int((base.get("rates") or [10, 6, 4, 2])[0]) if stage0_ripple(base) else 0
+
+
 def resolve_base(value: str) -> Path:
     from causalvc.weights import PRETRAINED_BASES, base_folder, ensure_base
 
@@ -189,6 +200,9 @@ def main() -> None:
     ap.add_argument("--energy-loss", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
     ap.add_argument("--tilt-loss", type=float, default=None, help="per-vowel spectral balance loss (see causalvc.decoder.train); default: the base's")
     ap.add_argument("--h-smooth", type=float, default=None, help="smoother held vowels (see causalvc.decoder.train); default: the base's")
+    ap.add_argument("--seed", type=int, default=None, help="fixed crop order, for builds compared with each other")
+    ap.add_argument("--up0-box", type=int, default=None, help="moving average on the decoder's first upsampler (see "
+                    "causalvc.decoder.train --up0-box; 0: none); default: the base's, else one hop on a v4.5 base")
     ap.add_argument("--ps-loudness", action=argparse.BooleanOptionalAction, default=None, help="train on pitch-synchronous loudness, as conversion uses (default: on; --no-ps-loudness for the old plain 10 ms RMS)")
     ap.add_argument("--decorr", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
     ap.add_argument("--noise-aug", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
@@ -210,6 +224,8 @@ def main() -> None:
         return
     base_dir = resolve_base(a.base) if resume is None else base_for_resume(a.base, resume[1])
     base = json.loads((base_dir / "args.json").read_text())
+    if a.up0_box and (a.up0_box < 0 or base.get("snake") or base.get("silu") or base.get("vocoder") == "spec"):
+        raise SystemExit("--up0-box is for a base whose first upsampler is a plain transposed conv (v4.5, v4), not this one")
 
     def beside(name: str, fallback: str) -> str:
         """A file shipped inside the base folder, if it is there; otherwise the path the base was trained with."""
@@ -271,6 +287,16 @@ def main() -> None:
     keep, taps = base.get("aa_ups_keep_hz") or 0, base.get("aa_ups_taps") or 0
     argv += ["--aa-ups-keep-hz", str(keep)] if keep else []
     argv += ["--aa-ups-taps", str(taps)] if taps else []
+    # A half-trained voice carries on with the first-upsampler smoothing it started with.
+    if a.up0_box is not None:
+        up0_box = a.up0_box
+    else:
+        up0_box = int(resume[1].get("up0_box") or 0) if resume is not None else up0_box_default(base)
+        if resume is not None and not up0_box and up0_box_default(base):
+            print("this voice started before builds smoothed the decoder's first upsampler and carries on without it; "
+                  "start over (--restart) to rebuild it with less grain", flush=True)
+    argv += ["--up0-box", str(up0_box)] if up0_box else []
+    argv += ["--seed", str(a.seed)] if a.seed is not None else []
     argv += ["--vocoder", "spec", "--spec-ch", str(base["spec_ch"]), "--spec-blocks", str(base["spec_blocks"]), "--spec-sr", str(base.get("spec_sr", 48000)),
                                       "--spec-lifter-ms", str(base.get("spec_lifter_ms", 0.0)),
                                       "--spec-minphase-ms", str(base.get("spec_minphase_ms", 0.0)),

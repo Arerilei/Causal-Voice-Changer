@@ -240,6 +240,34 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             argv4 = captured["argv"]
             self.assertEqual(argv4[argv4.index("--aa-ups-keep-hz") + 1], "5300")
             self.assertNotIn("--aa-ups-taps", argv4)
+            self.assertEqual(argv4[argv4.index("--up0-box") + 1], "10")  # new v4.5 voices smooth the first upsampler
+
+            def run(*extra, resume=None):
+                captured.clear()
+                with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main), \
+                        patch.object(build, "checkpoint_info", return_value=resume), \
+                        patch.object(build, "base_for_resume", return_value=base_dir):
+                    build.sys.argv = ["build.py", "--name", "TestV45", "--audio", str(audio), "--base", str(base_dir), *extra]
+                    build.main()
+                return captured["argv"]
+
+            self.assertNotIn("--up0-box", run("--restart", "--up0-box", "0"))
+            resumed = run(resume=(100, {"aa_ups_keep_hz": 5300}))
+            self.assertIn("--resume", resumed)
+            self.assertNotIn("--up0-box", resumed)  # a half-built voice carries on as it began
+            argv5 = run(resume=(100, {"aa_ups_keep_hz": 5300, "up0_box": 10}))
+            self.assertIn("--resume", argv5)
+            self.assertEqual(argv5[argv5.index("--up0-box") + 1], "10")
+            with self.assertRaises(SystemExit):
+                run("--restart", "--up0-box", "-1")
+            (base_dir / "args.json").write_text(json.dumps({**base_args, "aa_ups_keep_hz": 5300, "silu": True}))
+            self.assertIn("--init", run("--restart"))
+            self.assertNotIn("--up0-box", captured["argv"])  # v5's first upsampler interpolates: no ripple to smooth
+            with self.assertRaises(SystemExit):
+                run("--restart", "--up0-box", "10")
+            (base_dir / "args.json").write_text(json.dumps({k: v for k, v in base_args.items() if k != "aa_ups_keep_hz"}))
+            self.assertIn("--init", run("--restart"))
+            self.assertNotIn("--up0-box", captured["argv"])  # v4 stays as it was
 
     def test_aa_filter_3_oversamples_pre_upsampler_snakes_and_takes_a_v5_base(self):
         from causalvc.decoder.train import own_key
@@ -458,6 +486,27 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         from causalvc.decoder.filters import effective_cfg
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 5300}), effective_cfg({**cfg, "aa_ups_keep_hz": 5000, "aa_ups_taps": 128}))
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 4800, "aa_ups_taps": 128})["aa_ups_keep_hz"], 4800)
+
+    def test_up0_box_nulls_the_first_upsamplers_100_hz_ripple_and_survives_the_load_time_retune(self):
+        cfg = dict(channels=64, dim=48, bands=4, glide="next", exc="bandlimit", smooth_in="p", content_hz=100,
+                   antialias=True, aa_filter=2, aa_ups_only=True, aa_ups_min_hz=24000, aa_ups_keep_hz=5300)
+        plain, box = Decoder(2, **cfg).eval(), Decoder(2, **cfg, up0_box=10).eval()
+        self.assertIsNone(plain.ups[0].lpf)
+        self.assertEqual(set(plain.state_dict()), set(box.state_dict()))  # rebuilt from cfg: any v4.5 weights load
+        box.load_state_dict(plain.state_dict())
+        x = torch.randn(1, plain.ups[0].conv.weight.shape[0], 1).repeat(1, 1, 40)  # a steady frame
+        with torch.no_grad():
+            y0, y1 = plain.ups[0](x)[..., 100:], box.ups[0](x)[..., 100:]
+        ripple = lambda y: float((y - y.mean(-1, keepdim=True)).pow(2).mean() / y.pow(2).mean())  # noqa: E731
+        self.assertGreater(ripple(y0), 1e-3)  # the transposed conv repeats a pattern every hop
+        self.assertLess(ripple(y1), 1e-9)  # the moving average over one hop leaves the steady level
+        w = box.ups[0].lpf.weight.clone()
+        box.set_ups_filter(5000, 128)  # the app's v4.5 retune must not take the moving average for its own filter
+        self.assertTrue(torch.equal(box.ups[0].lpf.weight, w))
+        self.assertIsNone(getattr(box.ups[0], "lpf_trained", None))
+        self.assertEqual(box.ups[2].lpf.weight.shape[-1], 128)
+        with self.assertRaises(AssertionError):
+            Decoder(2, **{**cfg, "snake": True, "aa_ups_only": False, "aa_ups_min_hz": 0, "aa_ups_keep_hz": 0}, up0_box=10)
 
     def test_the_s_filter_aligns_the_two_filters_and_ramps_between_them(self):
         from causalvc.decoder.model import CausalLPF
@@ -913,6 +962,32 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 for i in range(0, T, 2)
             ])
         self.assertLess(float((y_off3 - y_st3).abs().max().item()), 1e-6)
+
+        # 5a) up0_box on a v4.5 decoder: streaming applies the first upsampler's moving average as training does, also
+        # after the app's load-time retune of the later upsamplers' filters.
+        box_cfg = {**ups_cfg, "aa_ups_keep_hz": 5300, "up0_box": 10}
+        dec_box = Decoder(2, **box_cfg).eval()
+        dec_box.load_state_dict(v4.state_dict())
+        dec_box.set_ups_filter(5000, 128)
+        self.assertEqual(tuple(dec_box.ups[0].lpf.weight.shape[-1:]), (10,))
+        for mod in dec_box.modules():
+            if torch.nn.utils.parametrize.is_parametrized(mod, "weight"):
+                torch.nn.utils.parametrize.remove_parametrizations(mod, "weight", leave_parametrized=True)
+        fake_fast.dec = dec_box
+        fake_fast.st = {}
+        with torch.no_grad():
+            y_off_box = dec_box.generate(h, g, exc, reg=reg)[0, 0]
+            y_st_box = torch.cat([
+                fake_fast._generate(h[..., i : i + 2], g, exc[..., i * FRAME : (i + 2) * FRAME], reg=reg[:, i : i + 2])
+                for i in range(0, T, 2)
+            ])
+        self.assertLess(float((y_off_box - y_st_box).abs().max().item()), 1e-6)
+        plain = Decoder(2, **{**box_cfg, "up0_box": 0}).eval()
+        plain.load_state_dict(v4.state_dict())
+        plain.set_ups_filter(5000, 128)
+        with torch.no_grad():
+            y_plain = plain.generate(h, g, exc, reg=reg)[0, 0]
+        self.assertGreater(float((y_off_box - y_plain).abs().max().item()), 1e-4)  # and it is there
 
         # 5b) aa_ups_min_hz=48000 low-passes ups[3] alone, needs aa_ups_only, transfers v4 exactly and streams bit-closely.
         with self.assertRaises(AssertionError):
