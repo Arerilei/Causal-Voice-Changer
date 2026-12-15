@@ -57,9 +57,10 @@ run voices on the processor: set Chunk to 60 ms or more.
   9.7 ms). Turn it off if a graphics card converts wrongly or not at all with it.
 - **Input noise reduction**: [Hushwire](https://github.com/mojowozo/Hushwire)
   (Amazon Voice Focus; the default, strongest, adds about 31 ms) or RNNoise
-  (lighter, adds 20 ms). Hushwire's model is Amazon's and isn't included: the
-  app asks before downloading it once from Amazon, and shares it with the
-  Hushwire plugin if that's installed.
+  (lighter, no added delay: it runs inside the voice's own lookahead).
+  Hushwire's model is Amazon's and isn't included: the app asks before
+  downloading it once from Amazon, and shares it with the Hushwire plugin if
+  that's installed.
 - **Devices** (Audio page): on Windows each device is picked by driver (WASAPI
   or ASIO), then device, then, for an ASIO interface, its channels, instead of
   from one list of every device and channel.
