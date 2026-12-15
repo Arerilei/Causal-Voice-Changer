@@ -64,6 +64,7 @@ class VoiceFileError(ValueError):
 #: Where the shared networks were trained, on a machine that has them there instead of the downloaded base.
 SHARED_LOCAL = {
     "encoder.pt": (
+        "runs/models/enc-v5-window/encoder.pt",
         "runs/models/enc-100hz-v4-pause-t1/encoder.pt",
         "runs/models/enc-100hz-v4-robust/encoder.pt",
         "runs/models/enc-100hz-v4/encoder.pt",
