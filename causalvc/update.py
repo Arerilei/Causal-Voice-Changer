@@ -6,7 +6,7 @@ when the rest of the project fails to start (an update may be what fixes that).
 
 A release is the whole project folder (see .github/workflows/app-builds.yml), so an update
 copies the new files over this folder, keeping everything the user made or installed.
-The only thing sent to GitHub is an anonymous request for the latest release.
+The only things sent to GitHub are anonymous requests for the published releases.
 """
 
 from __future__ import annotations
@@ -101,28 +101,40 @@ def _get(url: str, accept: str = "application/vnd.github+json"):
 
 
 def notes_text(markdown: str) -> str:
-    """Release notes (GitHub Markdown) as plain text the update window can show as it is: list
-    items get a bullet, headings lose their #, links keep their text, and **bold**, *italics*
+    """Release notes (GitHub Markdown) as the plain lines the windows lay out (`note_line` in update.rs,
+    `NoteLine` in Updates.cs): "# " starts a heading of any size, "• " or a number a list item, and two
+    spaces of indent are one level of nesting. Links keep their text, and **bold**, *italics*, _italics_
     and `code` lose their marks."""
-    lines = []
+    lines, nesting = [], []  # nesting: the indents of the list items this line is inside
     for line in markdown.replace("\r\n", "\n").split("\n"):
-        indent = len(line) - len(line.lstrip(" \t"))
-        body = line.strip()
-        if re.fullmatch(r"(?:[-*_]\s*){3,}", body):  # a horizontal rule
+        line = line.expandtabs(4).rstrip()
+        body = line.lstrip()
+        indent = len(line) - len(body)
+        if not body or re.fullmatch(r"(?:[-*_]\s*){3,}", body):  # blank, or a horizontal rule
             lines.append("")
             continue
         heading = re.match(r"#{1,6}\s+(.*?)\s*#*$", body)
-        item = re.match(r"[-*+]\s+(.*)", body)
+        item = re.match(r"([-*+•]|\d{1,3}[.)])\s+(.*)", body)
         if heading:
-            body = heading.group(1)
+            nesting.clear()
+            start, body = "# ", heading.group(1)
         elif item:
-            body = "  " * (indent // 2) + "• " + item.group(1)
+            while nesting and nesting[-1] >= indent:
+                nesting.pop()
+            start = "  " * len(nesting) + ("• " if item.group(1) in "-*+•" else item.group(1) + " ")
+            nesting.append(indent)
+            body = item.group(2)
+        else:
+            if not indent:
+                nesting.clear()
+            start = "  " * len(nesting)  # more of the item above
         body = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", body)  # [text](url) and images
         body = re.sub(r"(\*\*|__)(.+?)\1", r"\2", body)
         body = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"\1", body)
+        body = re.sub(r"(?<![\w`])_(?!\s)([^`]+?)(?<!\s)_(?![\w`])", r"\1", body)  # not inside snake_case
         body = re.sub(r"`([^`]*)`", r"\1", body)
-        lines.append(body)
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        lines.append(start + body)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip("\n")
 
 
 def release_info(data: dict, suffix: str | None = None) -> dict:
@@ -139,21 +151,36 @@ def release_info(data: dict, suffix: str | None = None) -> dict:
             "url": data.get("html_url") or f"https://github.com/{REPO}/releases", "asset": asset}
 
 
-def release_notes(data: dict) -> str:
-    """One release's notes as plain text, cut to NOTES_CHARS at a line break."""
+def release_notes(data: dict, limit: int | None = NOTES_CHARS) -> str:
+    """One release's notes as notes_text has them, cut to ``limit`` characters at a line break (None: whole)."""
     notes = notes_text(data.get("body") or "")
-    if len(notes) > NOTES_CHARS:
-        notes = notes[:NOTES_CHARS].rsplit("\n", 1)[0] + "\n…"
+    if limit is not None and len(notes) > limit:
+        notes = notes[:limit].rsplit("\n", 1)[0] + "\n…"
     return notes
 
 
+def published(releases: list) -> list[dict]:
+    """GitHub's releases that have a version, newest first, without drafts and pre-releases."""
+    found = [r for r in releases if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
+             and isinstance(r.get("tag_name"), str) and parse_version(r["tag_name"])]
+    return sorted(found, key=lambda r: parse_version(r["tag_name"]), reverse=True)
+
+
+def past_release(data: dict, limit: int | None = NOTES_CHARS) -> dict:
+    """A release as the windows list it: version, date (YYYY-MM-DD) and notes."""
+    return {"version": data["tag_name"], "date": str(data.get("published_at") or "")[:10], "notes": release_notes(data, limit)}
+
+
 def history_info(releases: list, newest: str, count: int = HISTORY) -> list[dict]:
-    """The published releases older than ``newest``, newest first: version, date (YYYY-MM-DD) and notes."""
-    older = [r for r in releases if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")
-             and isinstance(r.get("tag_name"), str) and parse_version(r["tag_name"]) and is_newer(newest, r["tag_name"])]
-    older.sort(key=lambda r: parse_version(r["tag_name"]), reverse=True)
-    return [{"version": r["tag_name"], "date": str(r.get("published_at") or "")[:10], "notes": release_notes(r)}
-            for r in older[:count]]
+    """The published releases older than ``newest``, newest first."""
+    return [past_release(r) for r in published(releases) if is_newer(newest, r["tag_name"])][:count]
+
+
+def patch_notes_info(releases: list, current: str) -> list[dict]:
+    """The installed release and every one before it, newest first, with their whole notes (all the
+    published releases when the installed version isn't known)."""
+    return [past_release(r, None) for r in published(releases)
+            if parse_version(current) is None or not is_newer(r["tag_name"], current)]
 
 
 def latest() -> dict:
@@ -166,6 +193,12 @@ def history(newest: str) -> list[dict]:
     """The notes of the releases before ``newest``, for the update window."""
     with _get(f"{API}/repos/{REPO}/releases?per_page={HISTORY + 5}") as r:  # a few spare for pre-releases
         return history_info(json.loads(r.read().decode("utf-8")), newest)
+
+
+def patch_notes(current: str) -> list[dict]:
+    """The notes of the installed release and the ones before it, for View patch notes on the About page."""
+    with _get(f"{API}/repos/{REPO}/releases?per_page=100") as r:  # the most GitHub sends at once
+        return patch_notes_info(json.loads(r.read().decode("utf-8")), current)
 
 
 def sha256(path: Path) -> str:
@@ -258,6 +291,7 @@ class Updater:
     unpacked), installing (the app should now close), error, failed (the last install did not finish).
     A check at launch reports only a newer version that was not skipped; a manual check reports
     every outcome. In a git checkout an update is never installed: the window says to use git pull.
+    ``patch_notes`` has a state of its own (idle, loading, ready, error): reading them changes no update.
     """
 
     def __init__(self, app: str, emit, root: Path = ROOT):
@@ -270,7 +304,8 @@ class Updater:
         self.manual = False
         self.state = {"state": "idle", "current": current_version(root), "git": is_git_checkout(root),
                       "check_at_launch": self.settings["check_at_launch"], "version": "", "name": "", "notes": "",
-                      "history": [], "url": "", "progress": 0.0, "error": "", "manual": False}
+                      "history": [], "url": "", "progress": 0.0, "error": "", "manual": False,
+                      "patch_notes": {"state": "idle", "releases": [], "error": ""}}
         failed = self.work / FAILED.name
         if failed.is_file():
             try:
@@ -322,6 +357,20 @@ class Updater:
             past = []
         self._set(state="available", version=rel["version"], name=rel["name"], notes=rel["notes"], history=past,
                   url=rel["url"])
+
+    def load_patch_notes(self) -> None:
+        """Fetch the patch notes in the background; once loaded they are kept until the app closes."""
+        if self.state["patch_notes"]["state"] in ("loading", "ready"):
+            return
+        self._set(patch_notes={"state": "loading", "releases": [], "error": ""})
+        threading.Thread(target=self._load_patch_notes, daemon=True).start()
+
+    def _load_patch_notes(self) -> None:
+        try:
+            notes = {"state": "ready", "releases": patch_notes(self.state["current"]), "error": ""}
+        except Exception as error:
+            notes = {"state": "error", "releases": [], "error": f"Could not load the patch notes: {error}"}
+        self._set(patch_notes=notes)
 
     def skip(self, version: str) -> None:
         self.settings["skipped"] = version

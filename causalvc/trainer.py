@@ -480,7 +480,7 @@ class Service:
             print(f"could not save the queue: {error}", file=sys.stderr)
 
     UPDATE_COMMANDS = ("check_update", "download_update", "install_update", "skip_update", "later_update",
-                       "set_update_check")
+                       "set_update_check", "get_patch_notes")
 
     def update_command(self, cmd: str, args: dict) -> None:
         from causalvc.update import UpdateError
@@ -502,6 +502,8 @@ class Service:
                 if not isinstance(args.get("version"), str):
                     raise ConfigError("bad_request", "'version' is required")
                 u.skip(args["version"])
+            elif cmd == "get_patch_notes":
+                u.load_patch_notes()
             elif cmd == "later_update":
                 u.later()
             elif cmd == "set_update_check":

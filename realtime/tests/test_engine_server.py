@@ -77,6 +77,9 @@ class FakeUpdater:
     def set_check_at_launch(self, on):
         self.calls.append(("set_check_at_launch", on))
 
+    def load_patch_notes(self):
+        self.calls.append(("load_patch_notes",))
+
 
 class HangingShutdownEngine(FakeEngine):
     """Shutdown never returns, like an audio device that will not close."""
@@ -186,6 +189,8 @@ class EngineServerTest(unittest.TestCase):
         self.assertEqual(client.call("set_update_check", {"on": "yes"})["error"]["code"], "bad_request")
         client.call("set_update_check", {"on": False})
         self.assertEqual(updaters[0].calls[-1], ("set_check_at_launch", False))
+        self.assertTrue(client.call("get_patch_notes")["ok"])
+        self.assertEqual(updaters[0].calls[-1], ("load_patch_notes",))
         self.assertEqual(client.call("download_update")["error"]["code"], "no_update")
         self.assertTrue(client.call("install_update", {"pid": 4321})["ok"])
         self.assertEqual(updaters[0].calls[-1], ("install", 4321))

@@ -7,6 +7,7 @@
 
 using System.Diagnostics;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,18 +16,22 @@ namespace CausalVC.Realtime.Ui;
 
 /// The backend's update state (see causalvc.update.Updater).
 /// `History` holds the releases before `Version`, newest first, sent with "available".
+/// `PatchNotes` holds the installed release and the ones before it, once asked for.
 public sealed record UpdateInfo(
     string State, string Current, bool Git, bool CheckAtLaunch, string Version, string Notes,
-    IReadOnlyList<PastRelease> History, string Url, double Progress, string Error, bool Manual)
+    IReadOnlyList<PastRelease> History, string Url, double Progress, string Error, bool Manual, PatchNotes PatchNotes)
 {
     public static UpdateInfo From(JsonObject json) => new(
         Text(json, "state"), Text(json, "current"), Flag(json, "git"), Flag(json, "check_at_launch"),
-        Text(json, "version"), Text(json, "notes"), Releases(json), Text(json, "url"),
+        Text(json, "version"), Text(json, "notes"), Releases(json, "history"), Text(json, "url"),
         json["progress"] is JsonValue p && p.TryGetValue(out double progress) ? progress : 0,
-        Text(json, "error"), Flag(json, "manual"));
+        Text(json, "error"), Flag(json, "manual"),
+        json["patch_notes"] is JsonObject notes
+            ? new PatchNotes(Text(notes, "state"), Releases(notes, "releases"), Text(notes, "error"))
+            : new PatchNotes("idle", [], ""));
 
-    static List<PastRelease> Releases(JsonObject json) =>
-        json["history"] is JsonArray list
+    static List<PastRelease> Releases(JsonObject json, string key) =>
+        json[key] is JsonArray list
             ? list.OfType<JsonObject>().Select(r => new PastRelease(Text(r, "version"), Text(r, "date"), Text(r, "notes"))).ToList()
             : [];
 
@@ -37,8 +42,12 @@ public sealed record UpdateInfo(
         json[key] is JsonValue value && value.TryGetValue(out bool flag) && flag;
 }
 
-/// An earlier release, under Previous release notes in the update window. `Date` is YYYY-MM-DD, or empty.
+/// A release in a list of notes: Previous release notes in the update window, and the patch notes.
+/// `Date` is YYYY-MM-DD, or empty.
 public sealed record PastRelease(string Version, string Date, string Notes);
+
+/// The installed release's notes and the earlier ones'. `State`: idle, loading, ready, error.
+public sealed record PatchNotes(string State, IReadOnlyList<PastRelease> Releases, string Error);
 
 /// English text, from ../ui/i18n/en/*.ftl.
 static class UpdateText
@@ -72,6 +81,9 @@ static class UpdateText
     public const string FailedTitle = "The update did not finish";
     public const string TryAgain = "Try again";
     public const string Close = "Close";
+    public const string PatchNotesView = "View patch notes";
+    public const string PatchNotesTitle = "Patch notes";
+    public const string PatchNotesLoading = "Loading patch notes…";
 }
 
 /// Shows the backend's update state: the window when an update is found, its progress, and the
@@ -89,7 +101,10 @@ public sealed class Updates
     readonly SettingRow _checkRow;
     readonly Button _checkButton;
     readonly HyperlinkButton _pageButton = new() { Content = UpdateText.OpenPage, Visibility = Visibility.Collapsed };
+    readonly Button _patchNotesButton;
+    readonly TextBlock _versionText = Build.Text("—");
     ContentDialog? _dialog;
+    ScrollViewer? _patchNotes; // the patch notes window's content, while it is open
     ProgressBar? _progress;
     TextBlock? _progressText;
     bool _updatingToggle;
@@ -111,7 +126,10 @@ public sealed class Updates
         };
         _checkButton = Build.Button(UpdateText.CheckButton, (_, _) => _send("check_update", new JsonObject { ["manual"] = true }));
         _pageButton.Click += (_, _) => Open(Info?.Url);
-        _versionRow = new SettingRow(UpdateText.Version, null, Build.Text("—"));
+        _patchNotesButton = Build.Button(UpdateText.PatchNotesView, (_, _) => ShowWhenReady(ShowPatchNotes));
+        _versionText.VerticalAlignment = VerticalAlignment.Center;
+        _versionRow = new SettingRow(UpdateText.Version, null,
+            new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { _versionText, _patchNotesButton } });
         _checkRow = new SettingRow(UpdateText.Check, UpdateText.StatusUnknown,
             new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _pageButton, _checkButton } });
         Section = new SettingsSection(UpdateText.SectionUpdates)
@@ -127,6 +145,7 @@ public sealed class Updates
         bool changed = Info?.State != info.State;
         Info = info;
         Render();
+        RenderPatchNotes();
         if (!changed)
         {
             if (info.State == "downloading") ShowProgress(info);
@@ -163,7 +182,8 @@ public sealed class Updates
     void Render()
     {
         var info = Info;
-        _versionRow.Control = Build.Text(info?.Current is { Length: > 0 } current ? current : "—");
+        _versionText.Text = info?.Current is { Length: > 0 } current ? current : "—";
+        _patchNotesButton.IsEnabled = info is not null;
         _updatingToggle = true;
         _checkAtLaunch.IsOn = info?.CheckAtLaunch ?? true;
         _checkAtLaunch.IsEnabled = info is not null;
@@ -224,10 +244,7 @@ public sealed class Updates
             content.Children.Add(new ScrollViewer
             {
                 MaxHeight = 240,
-                Content = new TextBlock
-                {
-                    Text = info.Notes, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Padding = ClearOfScrollbar,
-                },
+                Content = new Border { Padding = ClearOfScrollbar, Child = NotesView(info.Notes) },
             });
         if (info.History.Count > 0)
             content.Children.Add(History(info.History));
@@ -264,24 +281,104 @@ public sealed class Updates
     static readonly Thickness ClearOfScrollbar = new(0, 0, 16, 0);
 
     /// Previous release notes: closed at first, then the earlier releases' notes, newest first.
-    static Expander History(IReadOnlyList<PastRelease> history)
+    static Expander History(IReadOnlyList<PastRelease> history) => new()
+    {
+        Header = UpdateText.History,
+        HorizontalAlignment = HorizontalAlignment.Stretch,
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        Content = new ScrollViewer { MaxHeight = 240, Content = ReleaseList(history) },
+    };
+
+    /// Releases with their notes, in the order given.
+    static StackPanel ReleaseList(IReadOnlyList<PastRelease> list)
     {
         var releases = new StackPanel { Spacing = 16, Padding = ClearOfScrollbar };
-        foreach (var release in history)
+        foreach (var release in list)
         {
             var entry = new StackPanel { Spacing = 4 };
             entry.Children.Add(Build.Text(release.Date.Length > 0 ? $"{release.Version} · {release.Date}" : release.Version,
-                "BodyStrongTextBlockStyle"));
+                "SubtitleTextBlockStyle"));
             if (release.Notes.Length > 0)
-                entry.Children.Add(new TextBlock { Text = release.Notes, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                entry.Children.Add(NotesView(release.Notes));
             releases.Children.Add(entry);
         }
-        return new Expander
+        return releases;
+    }
+
+    /// One line of release notes (see notes_text in causalvc/update.py): "# " starts a heading, a bullet or
+    /// a number a list item, and two spaces of indent are one level of nesting.
+    static readonly Regex NoteLine = new(@"^(?:# (?<heading>.*)|(?<indent> *)(?:(?<marker>•|\d+[.)]) )?(?<text>.*))$");
+
+    /// Release notes: bold headings, and list items whose wrapped lines stay clear of their bullet.
+    static StackPanel NotesView(string notes)
+    {
+        var lines = new StackPanel { Spacing = 4 };
+        foreach (var line in notes.Split('\n'))
         {
-            Header = UpdateText.History,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Content = new ScrollViewer { MaxHeight = 240, Content = releases },
+            var parts = NoteLine.Match(line.TrimEnd('\r')).Groups;
+            bool heading = parts["heading"].Success;
+            var text = Build.Text(parts[heading ? "heading" : "text"].Value, heading ? "BodyStrongTextBlockStyle" : "BodyTextBlockStyle");
+            text.IsTextSelectionEnabled = true;
+            var row = new Grid { ColumnSpacing = 8, Padding = new Thickness(16 * (parts["indent"].Length / 2), 0, 0, 0) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            if (parts["marker"].Success)
+            {
+                row.Children.Add(Build.Text(parts["marker"].Value));
+                Grid.SetColumn(text, 1);
+            }
+            else
+            {
+                Grid.SetColumnSpan(text, 2);
+            }
+            row.Children.Add(text);
+            lines.Children.Add(row);
+        }
+        return lines;
+    }
+
+    /// View patch notes: what the installed release and the earlier ones changed, loaded when first opened.
+    async Task ShowPatchNotes(XamlRoot root)
+    {
+        _patchNotes = new ScrollViewer { MaxHeight = 480, MinWidth = 360, MaxWidth = 480 };
+        _dialog = new ContentDialog
+        {
+            XamlRoot = root,
+            Title = UpdateText.PatchNotesTitle,
+            Content = _patchNotes,
+            CloseButtonText = UpdateText.Close,
+            DefaultButton = ContentDialogButton.Close,
+        };
+        _dialog.PrimaryButtonClick += (_, args) => // Try again: stays open
+        {
+            args.Cancel = true;
+            _send("get_patch_notes", null);
+        };
+        RenderPatchNotes();
+        _send("get_patch_notes", null);
+        bool offered = Info is { State: "available" };
+        try
+        {
+            await _dialog.ShowAsync();
+        }
+        finally
+        {
+            _dialog = null;
+            _patchNotes = null;
+        }
+        // An update found meanwhile had to wait: only one dialog can be open.
+        if (!offered && Info is { State: "available" }) ShowWhenReady(ShowAvailable);
+    }
+
+    void RenderPatchNotes()
+    {
+        if (_patchNotes is null || _dialog is null || Info is not { PatchNotes: var notes }) return;
+        _dialog.PrimaryButtonText = notes.State == "error" ? UpdateText.TryAgain : "";
+        _patchNotes.Content = notes.State switch
+        {
+            "ready" => ReleaseList(notes.Releases),
+            "error" => Build.Text(notes.Error),
+            _ => Build.Text(UpdateText.PatchNotesLoading),
         };
     }
 
