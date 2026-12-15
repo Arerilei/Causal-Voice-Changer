@@ -68,6 +68,7 @@ from tools.audio_fifo import AudioFrameFifo, BlockQueue, OutputSeam, enqueue_lat
 from tools.audio_thread import boost_audio_thread
 from tools.audio_routing import (
     ASIO_API,
+    JACK_API,
     check_options,
     uses_frame_fifo,
     scatter_mono,
@@ -1633,6 +1634,29 @@ class RealtimeEngine:
             self.input_stream.start()
             self.stream = self.input_stream
             return
+        if self.input_api == JACK_API and self.output_api == JACK_API:
+            pa_error = getattr(sd, "PortAudioError", RuntimeError)
+            stream = None
+            try:
+                stream = self.open_jack_duplex_stream()
+                stream.start()
+            except (pa_error, OSError) as error:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                self.output_queue = None
+                self.input_stream = None
+                self.output_stream = None
+                self.native_input_fifo.clear()
+                self.native_worker_wakeup.clear()
+                printt("JACK duplex stream unavailable (%s); falling back to separate streams", error)
+            else:
+                self.start_monitor_stream()
+                self.native_worker.start()
+                self.stream = stream
+                return
         self.start_output_stream(native=True)
         self.start_monitor_stream()
         self.input_stream = sd.InputStream(
@@ -1647,6 +1671,29 @@ class RealtimeEngine:
         self.native_worker.start()
         self.input_stream.start()
         self.stream = self.input_stream
+
+    def open_jack_duplex_stream(self):
+        """One full-duplex JACK stream when both input and output are on JACK/PipeWire,
+        so both sides share a single PipeWire graph node and input wakes the worker before
+        output runs."""
+        self.output_queue = AudioFrameFifo(1, max_frames=self.block_frame * 4)
+
+        def duplex(indata, outdata, frames, times, status):
+            self.native_fifo_input_callback(indata, frames, times, status)
+            self.output_audio_callback(outdata, frames, times, status)
+
+        stream = sd.Stream(
+            callback=duplex,
+            blocksize=0,
+            samplerate=self.samplerate,
+            channels=(self.input_channels, self.output_channels),
+            device=(sd.default.device[0], sd.default.device[1]),
+            dtype="float32",
+            **self.stream_kwargs(JACK_API),
+        )
+        self.input_stream = stream
+        self.output_stream = stream
+        return stream
 
     def open_asio_stream(self, with_input):
         """One stream for every role on the ASIO device: the input (when
@@ -1823,8 +1870,9 @@ class RealtimeEngine:
             revert_priority()
 
     def native_fifo_input_callback(self, indata, frames, times, status):
-        self.native_input_fifo.write(select_channels(indata, self.input_selectors))
-        self.native_worker_wakeup.set()
+        available = self.native_input_fifo.write(select_channels(indata, self.input_selectors))
+        if available >= self.block_frame:
+            self.native_worker_wakeup.set()
 
     def output_audio_callback(self, outdata, frames, times, status):
         self.note_read_period(self.output_queue, frames)
@@ -2089,36 +2137,52 @@ class RealtimeEngine:
 
     def refresh_denoiser(self):
         """Use the input denoiser the settings ask for, keeping the reported delay in step."""
-        with self.denoise_lock:
-            if not self.running or getattr(self, "block_frame", None) is None:
-                return
-            method = self.settings.input_denoise_method
-            chosen = None
-            if self.settings.input_denoise:
-                key = self.denoiser_key(method)
-                if key not in self.denoisers:
-                    self.denoisers[key] = self.build_denoiser(method)
-                chosen = self.denoisers[key]
-            denoiser, delay = chosen or (None, 0.0)
-            parallel = (denoiser is not None) and self.can_parallel_denoise(method, delay)
-            reported_delay = 0.0 if parallel else delay
-            if denoiser is self.active_denoiser and parallel == self.parallel_denoise_active:
-                return
-            self.delay_time += reported_delay - self.active_denoise_reported_delay
-            self.active_denoiser, self.active_denoise_delay = denoiser, delay
-            self.active_denoise_method = method if denoiser is not None else None
-            self.parallel_denoise_active = parallel
-            self.active_denoise_reported_delay = reported_delay
-            names = {"rnnoise": "RNNoise", "hushwire": f"Hushwire (Amazon Voice Focus, {self.settings.hushwire_model})"}
-            if denoiser is not None:
-                if parallel:
-                    printt("Input noise reduction: %s, 0 ms added (parallel in model lookahead)", names[method])
+        lock = self.__dict__.setdefault("denoise_lock", threading.RLock())
+        while True:
+            with lock:
+                if not self.running or getattr(self, "block_frame", None) is None:
+                    return
+                method = self.settings.input_denoise_method
+                if self.settings.input_denoise:
+                    key = self.denoiser_key(method)
+                    if key not in self.denoisers:
+                        cache = self.denoisers
+                        block_frame = self.block_frame
+                    else:
+                        chosen = self.denoisers[key]
+                        key = None
                 else:
-                    printt("Input noise reduction: %s, %d ms", names[method], round(delay * 1000))
-            elif self.settings.input_denoise:
-                printt("Input noise reduction: %s is not available, so the input is not denoised", names[method])
-            else:
-                printt("Input noise reduction: off")
+                    chosen = None
+                    key = None
+                if key is None:
+                    denoiser, delay = chosen or (None, 0.0)
+                    parallel = (denoiser is not None) and self.can_parallel_denoise(method, delay)
+                    reported_delay = 0.0 if parallel else delay
+                    if denoiser is self.active_denoiser and parallel == self.parallel_denoise_active:
+                        return
+                    self.delay_time += reported_delay - self.active_denoise_reported_delay
+                    self.active_denoiser, self.active_denoise_delay = denoiser, delay
+                    self.active_denoise_method = method if denoiser is not None else None
+                    self.parallel_denoise_active = parallel
+                    self.active_denoise_reported_delay = reported_delay
+                    names = {"rnnoise": "RNNoise", "hushwire": f"Hushwire (Amazon Voice Focus, {self.settings.hushwire_model})"}
+                    if denoiser is not None:
+                        if parallel:
+                            printt("Input noise reduction: %s, 0 ms added (parallel in model lookahead)", names[method])
+                        else:
+                            printt("Input noise reduction: %s, %d ms", names[method], round(delay * 1000))
+                    elif self.settings.input_denoise:
+                        printt("Input noise reduction: %s is not available, so the input is not denoised", names[method])
+                    else:
+                        printt("Input noise reduction: off")
+                    return
+            # Build outside denoise_lock so Hushwire's first-time WASM compile never stalls the audio thread.
+            built = self.build_denoiser(method)
+            with lock:
+                if not self.running or self.denoisers is not cache or self.block_frame != block_frame:
+                    return
+                if self.denoiser_key(method) == key:
+                    self.denoisers.setdefault(key, built)
 
     def refresh_treble_softener(self):
         """Soften sudden treble in the converted voice when the settings ask for it, keeping the reported delay in step."""
@@ -2188,7 +2252,7 @@ class RealtimeEngine:
                     # A denoiser that was missing for want of the model is built now.
                     if self.denoisers.get(f"hushwire:{variant}", False) is None:
                         del self.denoisers[f"hushwire:{variant}"]
-                    self.refresh_denoiser()
+                self.refresh_denoiser()
             self.emit_state()
 
         threading.Thread(target=fetch, name="hushwire-download", daemon=True).start()

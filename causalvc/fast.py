@@ -383,6 +383,7 @@ class FastStreamingVC:
             _ref_tone(torch.device(device))
         self.graphs = bool(graphs) and str(device).startswith("cuda")
         self.graph = None
+        self.graph_multistream = False
         self.reset()
 
     def set_voice(
@@ -736,15 +737,56 @@ class FastStreamingVC:
         x = gate_hidden(x, f0[None], loud[None], prev=(hz[..., :1], fz[:, :1], lz[:, :1]), alpha=self.hidden_gate)
         return x
 
+    def _run_mrf_block(self, i: int, j: int, r, x: torch.Tensor) -> torch.Tensor:
+        """One residual block inside upsample stage `i`."""
+        y = x
+        if r.a1 is not None:
+            for k, (c1, c2, a1, a2) in enumerate(zip(r.c1, r.c2, r.a1, r.a2)):
+                t = self._cconv(c1, self._aa_act(a1, y, ("g.a", i, j, k, 1)), ("g.r", i, j, k, 1))
+                y = y + self._cconv(c2, self._aa_act(a2, t, ("g.a", i, j, k, 2)), ("g.r", i, j, k, 2))
+        elif r.s1 is not None:
+            for k, (c1, c2, s1, s2) in enumerate(zip(r.c1, r.c2, r.s1, r.s2)):
+                t = self._cconv(c1, s1(y), ("g.r", i, j, k, 1))
+                y = y + self._cconv(c2, s2(t), ("g.r", i, j, k, 2))
+        elif getattr(r, "soft", None) is not None:
+            for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
+                t = self._cconv(c1, r.soft(y), ("g.r", i, j, k, 1))
+                y = y + self._cconv(c2, r.soft(t), ("g.r", i, j, k, 2))
+        else:
+            for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
+                t = self._cconv(c1, F.leaky_relu(y, 0.1), ("g.r", i, j, k, 1))
+                y = y + self._cconv(c2, F.leaky_relu(t, 0.1), ("g.r", i, j, k, 2))
+        return y
+
+    def _stage_src(self, i: int, src, exc: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Excitation projection for upsample stage `i` (independent of `u` and its LPF)."""
+        d = self.dec
+        if d.exc == "multirate":
+            e_i = d.source.stage_excitation(exc, d.stage_rates[i], d.stage_rem[i]).to(dtype)
+            return self._cconv(src, e_i, ("g.src", i))
+        if d.exc == "bandlimit":
+            return src(d.limit(exc[:, :-1], exc[:, -1:], d.stage_rates[i]).to(dtype))
+        return src(exc)
+
     def _generate(self, h: torch.Tensor, g: torch.Tensor, exc: torch.Tensor, reg: torch.Tensor | None = None,
                   s_open: torch.Tensor | None = None) -> torch.Tensor:
         """hidden [1, D, m] and excitation [1, C, m * FRAME] for the same frames -> waveform [m * FRAME]. `s_open` [m]
         (0..1 per frame): how far to open the trained upsampler filter where the app swapped in a tighter one."""
         d = self.dec
+        gs = getattr(self, "_graph_streams", None)
         x = self._cconv(d.pre, h, "g.pre") + d.pre_cond(g)[..., None]
         if d.reg_cond is not None and reg is not None:
             x = x + d.reg_cond(reg.to(d.reg_cond.weight.dtype)).transpose(1, 2)
         for i, (up, src, res) in enumerate(zip(d.ups, d.src, d.res)):
+            if gs is not None:
+                s0, s1 = gs[0], gs[1]
+                ev_src_f = torch.cuda.Event()
+                ev_src_j = torch.cuda.Event()
+                ev_src_f.record(s0)
+                s1.wait_event(ev_src_f)
+                with torch.cuda.stream(s1):
+                    s_i = self._stage_src(i, src, exc, x.dtype)
+                    ev_src_j.record(s1)
             if d.pre_acts is None:
                 x = F.leaky_relu(x, 0.1)
             elif isinstance(d.pre_acts[i], AntiAliasAct):  # aa_filter 3: its filters carry history across blocks
@@ -766,35 +808,38 @@ class FastStreamingVC:
                     u = torch.lerp(tight, w, self._s_ramp(s_open, u.shape[-1] // s_open.shape[0], ("s.last", i)).to(u.dtype))
                 elif up.lpf is not None:
                     u = self._lpf(up.lpf, u, ("g.uplpf", i))
-            if d.exc == "multirate":
-                e_i = d.source.stage_excitation(exc, d.stage_rates[i], d.stage_rem[i]).to(x.dtype)
-                s_i = self._cconv(src, e_i, ("g.src", i))
-            elif d.exc == "bandlimit":
-                s_i = src(d.limit(exc[:, :-1], exc[:, -1:], d.stage_rates[i]).to(x.dtype))
+            if gs is not None:
+                gs[0].wait_event(ev_src_j)
             else:
-                s_i = src(exc)
+                s_i = self._stage_src(i, src, exc, x.dtype)
             x = u + s_i
-            out = 0
-            for j, r in enumerate(res):
-                y = x
-                if r.a1 is not None:
-                    for k, (c1, c2, a1, a2) in enumerate(zip(r.c1, r.c2, r.a1, r.a2)):
-                        t = self._cconv(c1, self._aa_act(a1, y, ("g.a", i, j, k, 1)), ("g.r", i, j, k, 1))
-                        y = y + self._cconv(c2, self._aa_act(a2, t, ("g.a", i, j, k, 2)), ("g.r", i, j, k, 2))
-                elif r.s1 is not None:
-                    for k, (c1, c2, s1, s2) in enumerate(zip(r.c1, r.c2, r.s1, r.s2)):
-                        t = self._cconv(c1, s1(y), ("g.r", i, j, k, 1))
-                        y = y + self._cconv(c2, s2(t), ("g.r", i, j, k, 2))
-                elif getattr(r, "soft", None) is not None:
-                    for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
-                        t = self._cconv(c1, r.soft(y), ("g.r", i, j, k, 1))
-                        y = y + self._cconv(c2, r.soft(t), ("g.r", i, j, k, 2))
-                else:
-                    for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
-                        t = self._cconv(c1, F.leaky_relu(y, 0.1), ("g.r", i, j, k, 1))
-                        y = y + self._cconv(c2, F.leaky_relu(t, 0.1), ("g.r", i, j, k, 2))
-                out = out + y
-            x = out / len(res)
+            if gs is not None and len(res) > 1:
+                s0 = gs[0]
+                ev_mrf_f = torch.cuda.Event()
+                ev_mrf_f.record(s0)
+                ys: list[torch.Tensor] = [None] * len(res)  # type: ignore[list-item]
+                join_evs: list[torch.cuda.Event] = []
+                for j, r in enumerate(res):
+                    st = gs[j % len(gs)]
+                    if st is not s0:
+                        st.wait_event(ev_mrf_f)
+                    with torch.cuda.stream(st):
+                        ys[j] = self._run_mrf_block(i, j, r, x)
+                        if st is not s0:
+                            ev_j = torch.cuda.Event()
+                            ev_j.record(st)
+                            join_evs.append(ev_j)
+                for ev_j in join_evs:
+                    s0.wait_event(ev_j)
+                out = ys[0]
+                for y in ys[1:]:
+                    out = out + y
+                x = out / len(res)
+            else:
+                out = 0
+                for j, r in enumerate(res):
+                    out = out + self._run_mrf_block(i, j, r, x)
+                x = out / len(res)
         if d.post_act is None:
             xp = F.leaky_relu(x, 0.1)
         elif isinstance(d.post_act, AntiAliasAct):
@@ -926,6 +971,7 @@ class FastStreamingVC:
         while another voice keeps converting live audio on the same GPU.
         """
         self.graph = None
+        self.graph_multistream = False
         self.reset()
         self._prewarmed_n = None
         if not self.graphs:
@@ -949,8 +995,26 @@ class FastStreamingVC:
                 self._prewarmed_n = n
         except Exception as error:
             print(f"CUDA graph not used: {error}", flush=True)
-            self.graph, self.graphs, self._prewarmed_n = None, False, None
+            self.graph, self.graphs, self._prewarmed_n, self.graph_multistream = None, False, None, False
             self.reset()
+
+    def _capture_on_streams(self, side: torch.cuda.Stream, streams: tuple[torch.cuda.Stream, ...] | None) -> tuple[torch.cuda.CUDAGraph, torch.Tensor]:
+        """Warm up cuBLAS/cuDNN handles on `streams` and record one in-place step into a CUDA graph."""
+        self._graph_streams = streams
+        try:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(side):
+                self._step_in_place()
+                side.synchronize()
+                graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    out = self._step_in_place()
+                finally:
+                    graph.capture_end()
+            side.synchronize()
+            return graph, out
+        finally:
+            self._graph_streams = None
 
     @torch.inference_mode()
     def capture(self, n: int) -> None:
@@ -970,20 +1034,32 @@ class FastStreamingVC:
                 # thread_local: only this thread is held to capture's rules.
                 side = torch.cuda.Stream(self.device)
                 side.wait_stream(torch.cuda.current_stream(self.device))
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.stream(side):
-                    self._step_in_place()
-                    side.synchronize()
-                    graph.capture_begin(capture_error_mode="thread_local")
+                use_multi = (
+                    os.environ.get("CAUSALVC_GRAPH_MULTISTREAM", "1") not in ("0", "off", "false")
+                    and getattr(torch.version, "hip", None) is None
+                )
+                graph = out = None
+                captured_multi = False
+                if use_multi:
                     try:
-                        self.out = self._step_in_place()
-                    finally:
-                        graph.capture_end()
-                side.synchronize()
-                self.graph, self.graph_n = graph, n
+                        aux = (side, torch.cuda.Stream(self.device), torch.cuda.Stream(self.device))
+                        graph, out = self._capture_on_streams(side, aux)
+                        captured_multi = True
+                    except Exception as error:
+                        print(f"Multi-stream CUDA graph fallback to single-stream: {error}", flush=True)
+                        # Restore static slots and rebind model references cleanly before single-stream fallback.
+                        with torch.cuda.stream(side):
+                            for buf, start in zip(self.static, self.snapshot):
+                                buf.copy_(start)
+                        self._put(self.static)
+                        self.frames = self.snapshot_frames
+                        graph = None
+                if graph is None:
+                    graph, out = self._capture_on_streams(side, None)
+                self.graph, self.out, self.graph_n, self.graph_multistream = graph, out, n, captured_multi
         except Exception as error:  # a GPU or driver that cannot record: carry on without
             print(f"CUDA graph not used: {error}", flush=True)
-            self.graph, self.graphs = None, False
+            self.graph, self.graphs, self.graph_multistream = None, False, False
         self.reset()
 
     @torch.inference_mode()
@@ -1090,58 +1166,17 @@ class FastStreamingVC:
             return self.out.clone()
         if self.graph is not None:  # a different block length: back to running block by block
             self.graph = None
+            self.graph_multistream = False
             self.reset()
         return self._process(block, clean if use_clean else None, gate if use_clean else None)
 
-    def _process(
-        self,
-        block: torch.Tensor,
-        clean: torch.Tensor | None = None,
-        gate: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        m = block.shape[0] // FRAME
-        assert block.shape[0] == m * FRAME and m >= 1 and (self.hop100 or m % 2 == 0)
-        D = self.base_delay
-        buf = torch.cat([self.tail, block.to(self.device)])
-        self.tail = buf[-TAIL:]
-        self.frames += m
-
-        end_limit = None
-        frame_gate = nxt_gate = out_gate = None
-        if self.clean_shift > 0:
-            shift_f = self.clean_shift
-            shift_s = shift_f * FRAME
-            n_blk = block.shape[0]
-            raw_delayed = buf[-(n_blk + shift_s) : -shift_s]
-            c_blk = raw_delayed if clean is None else torch.where(self.parallel_clean > 0.5, clean.to(self.device), raw_delayed)
-            cbuf = torch.cat([self.clean_tail, c_blk])
-            self.clean_tail = cbuf[-TAIL:]
-            # Align cbuf (which ends shift_s samples earlier than buf) onto buf's exact sample indices.
-            c_aligned = torch.cat([cbuf[shift_s:], cbuf.new_zeros(shift_s)])
-            fbuf = torch.where(self.parallel_clean > 0.5, c_aligned, buf)
-            end_limit = buf.shape[0] - shift_s * self.parallel_clean
-            ones_g = buf.new_ones(m)
-            g_blk = ones_g if gate is None else torch.where(self.parallel_clean > 0.5, gate.to(self.device).clamp(0.0, 1.0), ones_g)
-            gbuf = torch.cat([self.gate_tail, g_blk])
-            self.gate_tail = gbuf[-(TAIL // FRAME) :]
-            D_c = D - shift_f
-            g_len = gbuf.shape[0]
-            frame_gate = gbuf[g_len - (D_c + m) : g_len - D_c]
-            nxt_gate = gbuf[g_len - D_c : g_len - D_c + 1]
-            out_gate = gbuf[g_len - (D_c + m + self.late) : g_len - (D_c + self.late)]
-            # 1-frame lookahead gate (already in gbuf since D_c >= 1) so the output mute opens BEFORE word onset.
-            out_gate_ahead = gbuf[g_len - (D_c + m + self.late - 1) : g_len - (D_c + self.late - 1)]
-        else:
-            fbuf = buf
-            out_gate_ahead = None
-
-        wav16 = self.resample(buf[None])[0]
+    def _content_frames(self, wav16: torch.Tensor, m: int, D: int, first: int) -> torch.Tensor:
+        """Encode new frames and assemble `[m, 768]` content vectors (disjoint from pitch/acoustic state)."""
         if self.hop100:
             for step in self._encode(wav16[-(240 + 160 * m) :], m):
                 self.steps.append(step)
             self.steps = self.steps[-(m + D + 1) :]
             newest = self.frames - 1
-            first = self.frames - D - m
             zero = self.steps[0].new_zeros(self.steps[0].shape)
             content = []
             for f in range(first, first + m):
@@ -1150,35 +1185,46 @@ class FastStreamingVC:
             content = torch.stack(content)
             if self.index is not None and (self.graphs or self.rate > 0):
                 content = torch.lerp(content, lookup(content, self.index, self.index_unit), self.index_rate)
-        else:
-            for step in self._encode(wav16[-(240 + 160 * m) :], m // 2):
-                self.steps.append(step)
-            self.steps = self.steps[-(m // 2 + 3) :]
-            # Frame f is final now (f = frames - D - m .. frames - D - 1); it uses content frame f // 2,
-            # which is encoder step f // 2 + lookahead. The newest step is frames // 2 - 1.
-            newest = self.frames // 2 - 1
-            first = self.frames - D - m
-            zero = self.steps[0].new_zeros(self.steps[0].shape)
-            smooth_c = "c" in self.dec.smooth_in
-            s_lo = first // 2 - int(smooth_c)
-            s_hi = (first + m - 1) // 2
-            c50 = []
-            for s_idx in range(s_lo, s_hi + 1):
-                back = newest - (s_idx + self.enc.lookahead)  # how many steps before the newest
-                c50.append(self.steps[-1 - back] if s_idx >= 0 and 0 <= back < len(self.steps) else zero)
-            c50_t = torch.stack(c50)
-            if self.index is not None and (self.graphs or self.rate > 0):
-                c50_t = torch.lerp(c50_t, lookup(c50_t, self.index, self.index_unit), self.index_rate)
-            content = []
-            for f in range(first, first + m):
-                if f < 0:
-                    content.append(zero)
-                elif smooth_c and f % 2 == 0 and f > 0:
-                    content.append(0.5 * (c50_t[f // 2 - s_lo] + c50_t[f // 2 - 1 - s_lo]))
-                else:
-                    content.append(c50_t[f // 2 - s_lo])
-            content = torch.stack(content)
+            return content
+        for step in self._encode(wav16[-(240 + 160 * m) :], m // 2):
+            self.steps.append(step)
+        self.steps = self.steps[-(m // 2 + 3) :]
+        # Frame f is final now (f = frames - D - m .. frames - D - 1); it uses content frame f // 2,
+        # which is encoder step f // 2 + lookahead. The newest step is frames // 2 - 1.
+        newest = self.frames // 2 - 1
+        zero = self.steps[0].new_zeros(self.steps[0].shape)
+        smooth_c = "c" in self.dec.smooth_in
+        s_lo = first // 2 - int(smooth_c)
+        s_hi = (first + m - 1) // 2
+        c50 = []
+        for s_idx in range(s_lo, s_hi + 1):
+            back = newest - (s_idx + self.enc.lookahead)  # how many steps before the newest
+            c50.append(self.steps[-1 - back] if s_idx >= 0 and 0 <= back < len(self.steps) else zero)
+        c50_t = torch.stack(c50)
+        if self.index is not None and (self.graphs or self.rate > 0):
+            c50_t = torch.lerp(c50_t, lookup(c50_t, self.index, self.index_unit), self.index_rate)
+        content = []
+        for f in range(first, first + m):
+            if f < 0:
+                content.append(zero)
+            elif smooth_c and f % 2 == 0 and f > 0:
+                content.append(0.5 * (c50_t[f // 2 - s_lo] + c50_t[f // 2 - 1 - s_lo]))
+            else:
+                content.append(c50_t[f // 2 - s_lo])
+        return torch.stack(content)
 
+    def _acoustic_and_excitation(
+        self,
+        wav16: torch.Tensor,
+        fbuf: torch.Tensor,
+        m: int,
+        D: int,
+        first: int,
+        end_limit: torch.Tensor | None,
+        frame_gate: torch.Tensor | None,
+        nxt_gate: torch.Tensor | None,
+    ):
+        """Pitch, loudness, tone, aperiodicity, rough repair, s_open, and Source excitation (disjoint from encoder)."""
         new_raw_f0, new_v = self._pitch_with_voicing(wav16[-(self._pitch_lead + 160 * m) :], m)
         p_first = first + self.pitch_ahead
         if p_first < 0:  # before any real frame is final the old runtime's history is silence too
@@ -1224,7 +1270,6 @@ class FastStreamingVC:
             prepadded=True,
         )[0]
 
-        g = self.dec.speaker(self.spk)
         tn = None
         if self.dec.tone is not None:  # each frame's tone is measured over it and the frame before
             raw_tn = tone(fbuf[None, fbuf.shape[0] - (D + m + 1) * FRAME : fbuf.shape[0] - D * FRAME])[0, 1:]
@@ -1278,7 +1323,6 @@ class FastStreamingVC:
             s_open = self._s_open(
                 fbuf, raw_f0, v, m, D, use_v, next_f0=nxt_raw_f0, next_v=nxt_v, end_limit=end_limit
             )
-        h = self._features(content, f0, loud, g, tn, v if use_v else None)
         if self.late:  # the excitation of a frame needs the next frame's pitch, so the waveform runs one frame behind
             f0_e = torch.cat([self.pending_f0, f0[:-1]])
             v_e = torch.cat([self.pending_v, v[:-1]]) if use_v else None
@@ -1296,8 +1340,6 @@ class FastStreamingVC:
             self.pending_f0, self.pending_v = f0[-1:], v[-1:]
             if use_ap:
                 self.pending_ap = ap[-1:]
-            held = h.new_zeros(1, h.shape[1], 1) if self.pending_h is None else self.pending_h
-            h, self.pending_h = torch.cat([held, h[..., :-1]], dim=-1), h[..., -1:]
             reg = self.dec.register_vec(f0_e[None], None if v_e is None else v_e[None]) if self.dec.reg_cond is not None else None
         elif self.pitch_ahead:
             exc = self.dec.source(
@@ -1326,6 +1368,77 @@ class FastStreamingVC:
         if use_ap:
             self.prev_ap = ap[-1:]
             self.breath_white = self.dec.source.last_breath_white
+        return f0, loud, tn, v, use_v, s_open, exc, reg
+
+    def _process(
+        self,
+        block: torch.Tensor,
+        clean: torch.Tensor | None = None,
+        gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        m = block.shape[0] // FRAME
+        assert block.shape[0] == m * FRAME and m >= 1 and (self.hop100 or m % 2 == 0)
+        D = self.base_delay
+        buf = torch.cat([self.tail, block.to(self.device)])
+        self.tail = buf[-TAIL:]
+        self.frames += m
+
+        end_limit = None
+        frame_gate = nxt_gate = out_gate = None
+        if self.clean_shift > 0:
+            shift_f = self.clean_shift
+            shift_s = shift_f * FRAME
+            n_blk = block.shape[0]
+            raw_delayed = buf[-(n_blk + shift_s) : -shift_s]
+            c_blk = raw_delayed if clean is None else torch.where(self.parallel_clean > 0.5, clean.to(self.device), raw_delayed)
+            cbuf = torch.cat([self.clean_tail, c_blk])
+            self.clean_tail = cbuf[-TAIL:]
+            # Align cbuf (which ends shift_s samples earlier than buf) onto buf's exact sample indices.
+            c_aligned = torch.cat([cbuf[shift_s:], cbuf.new_zeros(shift_s)])
+            fbuf = torch.where(self.parallel_clean > 0.5, c_aligned, buf)
+            end_limit = buf.shape[0] - shift_s * self.parallel_clean
+            ones_g = buf.new_ones(m)
+            g_blk = ones_g if gate is None else torch.where(self.parallel_clean > 0.5, gate.to(self.device).clamp(0.0, 1.0), ones_g)
+            gbuf = torch.cat([self.gate_tail, g_blk])
+            self.gate_tail = gbuf[-(TAIL // FRAME) :]
+            D_c = D - shift_f
+            g_len = gbuf.shape[0]
+            frame_gate = gbuf[g_len - (D_c + m) : g_len - D_c]
+            nxt_gate = gbuf[g_len - D_c : g_len - D_c + 1]
+            out_gate = gbuf[g_len - (D_c + m + self.late) : g_len - (D_c + self.late)]
+            # 1-frame lookahead gate (already in gbuf since D_c >= 1) so the output mute opens BEFORE word onset.
+            out_gate_ahead = gbuf[g_len - (D_c + m + self.late - 1) : g_len - (D_c + self.late - 1)]
+        else:
+            fbuf = buf
+            out_gate_ahead = None
+
+        wav16 = self.resample(buf[None])[0]
+        first = self.frames - D - m
+        g = self.dec.speaker(self.spk)
+        gs = getattr(self, "_graph_streams", None)
+        if gs is not None:
+            # Overlap the content encoder on gs[0] with pitch + acoustic features + Source on gs[1].
+            s0, s1 = gs[0], gs[1]
+            ev_fork = torch.cuda.Event()
+            ev_join = torch.cuda.Event()
+            ev_fork.record(s0)
+            s1.wait_event(ev_fork)
+            with torch.cuda.stream(s1):
+                f0, loud, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
+                    wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate
+                )
+                ev_join.record(s1)
+            content = self._content_frames(wav16, m, D, first)
+            s0.wait_event(ev_join)
+        else:
+            content = self._content_frames(wav16, m, D, first)
+            f0, loud, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
+                wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate
+            )
+        h = self._features(content, f0, loud, g, tn, v if use_v else None)
+        if self.late:
+            held = h.new_zeros(1, h.shape[1], 1) if self.pending_h is None else self.pending_h
+            h, self.pending_h = torch.cat([held, h[..., :-1]], dim=-1), h[..., -1:]
         out = self._generate(h, g, exc, reg=reg, s_open=s_open)
         if out_gate is not None:
             out_open = (torch.maximum(out_gate, out_gate_ahead) / 0.15).clamp(0.0, 1.0)
