@@ -10,6 +10,7 @@ from tools.audio_routing import (
     is_native_api,
     scatter_mono,
     select_channels,
+    uses_frame_fifo,
 )
 
 
@@ -20,6 +21,12 @@ class AudioRoutingTest(unittest.TestCase):
         self.assertFalse(is_native_api(WASAPI_API))
         self.assertFalse(is_native_api(ALSA_API))
         self.assertFalse(is_native_api("File"))
+
+    def test_wasapi_joins_jack_and_asio_on_the_frame_fifo(self):
+        for api in (JACK_API, ASIO_API, WASAPI_API):
+            self.assertTrue(uses_frame_fifo(api), api)
+        self.assertFalse(uses_frame_fifo(ALSA_API))
+        self.assertFalse(uses_frame_fifo("File"))
 
     def test_select_channels_picks_selected_jack_ports(self):
         indata = np.arange(12, dtype=np.float32).reshape(3, 4)

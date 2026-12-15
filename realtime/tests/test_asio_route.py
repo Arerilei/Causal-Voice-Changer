@@ -2,6 +2,7 @@
 monitor on the same ASIO device must share one stream (a second open fails with
 "Device unavailable [PaErrorCode -9985]")."""
 
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +14,7 @@ from engine.core import EngineError
 from engine.devices import Endpoint
 from engine.settings import SettingError, coerce_setting
 from tools.asio import BufferSizes
+from tools.audio_fifo import AudioFrameFifo
 from tools.audio_routing import ASIO_API, WASAPI_API
 
 ASIO = 4
@@ -288,6 +290,86 @@ class BufferSizesTest(unittest.TestCase):
         for bad in (100, True, "128", 12.5):
             with self.assertRaises(SettingError):
                 coerce_setting("asio_buffer", bad)
+
+
+class WasapiRouteTest(AsioCase):
+    """WASAPI runs at the Windows mixer's period with a frame FIFO and a worker, like JACK, instead of two
+    streams forced to the block size (a block of buffering each, drifting 0-1 block apart)."""
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 5.0
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "the worker did not convert the block in time")
+            time.sleep(0.002)
+
+    def test_both_streams_open_at_the_devices_period(self):
+        engine = self.engine("wasapi mic", "wasapi speakers")
+        engine.start_stream()
+
+        streams = {stream.kind: stream for stream in self.sd.opened}
+        self.assertEqual(sorted(streams), ["input", "output"])
+        for stream in streams.values():
+            self.assertEqual(stream.options["blocksize"], 0)
+            self.assertEqual(stream.options["latency"], "low")
+            self.assertEqual(stream.options["extra_settings"], {"auto_convert": True})
+        self.assertIsInstance(engine.output_queue, AudioFrameFifo)
+        self.assertIs(engine.stream, streams["input"])
+        # No channel selectors on WASAPI: the FIFO keeps every channel the input stream opened.
+        self.assertEqual(engine.native_input_fifo.channels, streams["input"].options["channels"])
+
+    def test_mixer_periods_become_whole_blocks_in_order(self):
+        engine = self.engine("wasapi mic", "wasapi speakers")
+        engine.start_stream()
+        callback = next(stream for stream in self.sd.opened if stream.kind == "input").options["callback"]
+        period = 480  # the Windows mixer's 10 ms
+        signal = np.linspace(-0.5, 0.5, 3 * engine.block_frame, dtype=np.float32)  # within both FIFOs' 4 blocks
+        for start in range(0, signal.shape[0], period):
+            chunk = signal[start : start + period]
+            callback(np.stack([chunk, chunk], axis=1), period, None, None)
+        self.wait_for(lambda: engine.output_queue.available_frames >= signal.shape[0])
+
+        np.testing.assert_allclose(engine.output_queue.read(signal.shape[0])[:, 0], signal, atol=1e-6)
+        self.assertEqual(engine.native_input_fifo.available_frames, 0)
+
+    def test_an_error_converting_stops_the_route(self):
+        engine = self.engine("wasapi mic", "wasapi speakers")
+        engine.start_stream()
+        engine.running = True
+        self.assertTrue(engine.streams_active())
+
+        def fail(*args):
+            raise RuntimeError("conversion failed")
+
+        engine.audio_callback = fail
+        callback = next(stream for stream in self.sd.opened if stream.kind == "input").options["callback"]
+        chunk = np.zeros((engine.block_frame, 2), dtype=np.float32)
+        with mock.patch("engine.core.printt"):
+            callback(chunk, engine.block_frame, None, None)
+            self.wait_for(lambda: not engine.native_worker.is_alive())
+        # As when an error stopped the input stream, tick() sees the route is down and returns to idle.
+        self.assertFalse(engine.streams_active())
+
+    def test_the_worker_ends_quietly_when_stopped_mid_block(self):
+        engine = self.engine("wasapi mic", "wasapi speakers")
+        engine.start_stream()
+        worker = engine.native_worker
+        escaped = []
+        with mock.patch("threading.excepthook", lambda args: escaped.append(args.exc_type)):
+            engine.native_input_fifo = None  # what stop() leaves the worker after it checked the stop event
+            engine.native_worker_wakeup.set()
+            worker.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(escaped, [])
+
+
+class AudioThreadTest(unittest.TestCase):
+    def test_priority_boost_is_a_no_op_off_windows(self):
+        from tools.audio_thread import boost_audio_thread
+
+        for platform in ("linux", "win32"):  # on Linux, the Windows branch finds no avrt and falls back too
+            with mock.patch("tools.audio_thread.sys.platform", platform):
+                revert = boost_audio_thread()
+                self.assertIsNone(revert())
 
 
 if __name__ == "__main__":

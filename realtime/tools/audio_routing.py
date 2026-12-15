@@ -34,6 +34,16 @@ def is_native_api(api_name):
     return api_name in (JACK_API, ASIO_API)
 
 
+def uses_frame_fifo(api_name):
+    """Whether a route on ``api_name`` runs its streams at the device's own period (blocksize=0), with a frame
+    FIFO between the devices and a worker that converts whole blocks.
+
+    JACK and ASIO must. WASAPI's shared mode runs at the Windows mixer's period (10 ms), so the same route
+    there replaces two streams forced to the block size, which buffer a block each and drift a random
+    0-1 block apart. ALSA keeps the block-sized streams."""
+    return is_native_api(api_name) or api_name == WASAPI_API
+
+
 def is_offered(api_name, device_name):
     """Whether a device is listed without ``show_all``."""
     if api_name == ALSA_API:
