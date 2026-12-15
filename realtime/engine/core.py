@@ -65,10 +65,11 @@ from engine.settings import (
 from engine.version import APP_TITLE, BUILD_LABEL
 from infer import causalvc_backend
 from tools.audio_fifo import AudioFrameFifo, BlockQueue, OutputSeam, enqueue_latest
+from tools.audio_thread import boost_audio_thread
 from tools.audio_routing import (
     ASIO_API,
     check_options,
-    is_native_api,
+    uses_frame_fifo,
     scatter_mono,
     select_channels,
     stream_options,
@@ -1130,6 +1131,11 @@ class RealtimeEngine:
         def active(stream):
             return stream is not None and bool(getattr(stream, "active", False))
 
+        worker = getattr(self, "native_worker", None)
+        if worker is not None and not worker.is_alive():
+            # The thread converting a frame-FIFO route's blocks ended on an error (logged): the streams still
+            # run but carry only silence. A route converting in the input callback stops its stream instead.
+            return False
         if self.file_source_active:
             # File input owns no PortAudio input stream: decoded blocks are
             # fed into audio_callback by FileAudioSource.
@@ -1546,7 +1552,7 @@ class RealtimeEngine:
         if self.file_source_active:
             self.start_file_stream()
             return
-        if is_native_api(self.input_api):
+        if uses_frame_fifo(self.input_api):
             self.start_native_input_route()
             return
         self.start_output_stream()
@@ -1572,12 +1578,12 @@ class RealtimeEngine:
     def start_output_stream(self, native=None):
         """Open the main output.
 
-        JACK owns its period size, so a JACK output (or any output fed by the
-        native input worker) reads from a frame FIFO with blocksize=0.  ALSA
-        outputs keep the fixed block queue.
+        JACK, ASIO and WASAPI outputs (and any output fed by the native input
+        worker) read from a frame FIFO at the device's own period
+        (blocksize=0).  ALSA outputs keep the fixed block queue.
         """
         if native is None:
-            native = is_native_api(self.output_api)
+            native = uses_frame_fifo(self.output_api)
         if self.output_api == ASIO_API and self.monitor_shares_asio:
             self.open_asio_stream(with_input=False).start()
             return
@@ -1598,13 +1604,14 @@ class RealtimeEngine:
         self.output_stream.start()
 
     def start_native_input_route(self):
-        """Keep JACK's native period size separate from the conversion block."""
-        # These are capacity limits, not an added latency preset.  JACK
-        # callbacks feed their native 64/128/256-frame periods into the input
-        # FIFO; the worker consumes exact blocks.
+        """Keep the device's own period (JACK, ASIO, WASAPI) separate from the conversion block."""
+        # These are capacity limits, not an added latency preset.  The input
+        # callbacks feed their native periods (JACK's 64-256 frames, WASAPI's
+        # 10 ms) into the input FIFO; the worker consumes exact blocks.
         fifo_capacity = self.block_frame * 4
+        # Without selectors (WASAPI) every channel the stream opened is kept.
         self.native_input_fifo = AudioFrameFifo(
-            len(self.input_selectors), max_frames=fifo_capacity
+            len(self.input_selectors) or self.input_channels, max_frames=fifo_capacity
         )
         self.native_worker_stop = threading.Event()
         self.native_worker_wakeup = threading.Event()
@@ -1789,22 +1796,31 @@ class RealtimeEngine:
         self.emit_state()
 
     def native_inference_worker(self):
-        while not self.native_worker_stop.is_set():
-            self.native_worker_wakeup.wait(0.05)
-            self.native_worker_wakeup.clear()
-            while not self.native_worker_stop.is_set():
-                input_block = self.native_input_fifo.read(self.block_frame, exact=True)
-                if input_block is None:
-                    break
-                self.native_inflight_frames = self.block_frame
-                try:
-                    self.audio_callback(input_block, self.block_frame, None, None)
-                except Exception:
-                    printt(traceback.format_exc())
-                    self.native_worker_stop.set()
-                    return
-                finally:
-                    self.native_inflight_frames = 0
+        # This run's own events: stop() clears the engine's references, and a later start makes new ones.
+        stop, wakeup = self.native_worker_stop, self.native_worker_wakeup
+        revert_priority = boost_audio_thread()
+        try:
+            while not stop.is_set():
+                wakeup.wait(0.05)
+                wakeup.clear()
+                while not stop.is_set():
+                    fifo = self.native_input_fifo
+                    if fifo is None:  # stopping
+                        return
+                    input_block = fifo.read(self.block_frame, exact=True)
+                    if input_block is None:
+                        break
+                    self.native_inflight_frames = self.block_frame
+                    try:
+                        self.audio_callback(input_block, self.block_frame, None, None)
+                    except Exception:
+                        printt(traceback.format_exc())
+                        stop.set()  # streams_active() now reports the route down, so tick() stops it
+                        return
+                    finally:
+                        self.native_inflight_frames = 0
+        finally:
+            revert_priority()
 
     def native_fifo_input_callback(self, indata, frames, times, status):
         self.native_input_fifo.write(select_channels(indata, self.input_selectors))
