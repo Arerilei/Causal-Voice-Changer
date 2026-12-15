@@ -125,7 +125,7 @@ translate by `code`.
 | `output_lpf` | bool (default true for v4 voices, false for antialiased ones until set): 13 kHz output low-pass against v4's high-end mirroring; the band it removes is refilled with noise shaped like the voice's own top band (breath, "s"), following its 6–9 kHz loudness; no added latency | live, per voice |
 | `index_rate` | number 0–1 (default 0 = off): how much of each content frame is drawn from the voice's index; does nothing for a voice without one (`has_index`) | live, per voice |
 | `vowel_smoothing` | bool (default true): gated smoothing of held, voiced sounds | live, global (per voice before; reset with `cleanup`) |
-| `content_look_back` | number (seconds, 0.1–1.8; default 0.5; 1.8 = full): how far back the content encoder's attention looks, per layer; the top of the range uses the encoder's whole trained window whatever its length. Shorter keeps long held notes from drifting noisy | live, global (reset with `cleanup`) |
+| `content_look_back` | number (seconds, 0.3–1.8; default 0.5; 1.8 = full): how far back the content encoder's attention looks, per layer; the top of the range uses the encoder's whole trained window whatever its length. Not in the apps (the shared encoder hears at 0.5 s what it hears with its whole window; longer lets long held notes drift noisy); for tests. A value saved before settings version 3 is dropped once | live, global |
 
 Per-voice settings are shared by every checkpoint of a voice and saved under the voice's
 name in `configs/voice_settings.json` (with `"checkpoint"`, the picked checkpoint when it is

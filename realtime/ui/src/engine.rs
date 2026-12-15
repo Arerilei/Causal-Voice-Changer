@@ -126,13 +126,6 @@ pub struct Settings {
     /// Gated smoothing of held, voiced sounds (smoother vowels, consonants untouched, no added delay).
     #[serde(default = "default_true")]
     pub vowel_smoothing: bool,
-    /// How far back the content encoder looks, in seconds; 1.8 (the top) is all of its trained window.  Global.
-    #[serde(default = "default_look_back")]
-    pub content_look_back: f32,
-}
-
-fn default_look_back() -> f32 {
-    0.5
 }
 
 fn default_pitch_baseline() -> f32 {

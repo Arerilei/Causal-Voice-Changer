@@ -175,7 +175,7 @@ class SharedVersionsTest(unittest.TestCase):
             self.assertNotIn(current, old)  # else every start would download it again
             self.assertEqual(len(set(old)), len(old))
             self.assertTrue(all(len(digest) == 64 for digest in (current, *old)))
-        self.assertEqual(len(weights.OLD_ENCODERS), 2)  # the shipped encoder and the first update
+        self.assertEqual(len(weights.OLD_ENCODERS), 3)  # the shipped encoder and the two updates before this one
 
 
 if __name__ == "__main__":

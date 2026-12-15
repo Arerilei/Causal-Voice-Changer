@@ -84,9 +84,10 @@ ASIO_BUFFER_SIZES = (0, 32, 64, 96, 128, 192, 256, 512, 1024, 2048)
 MONITOR_HOTKEY_MAX_LENGTH = 64
 
 # Protocol name -> key in a voice's saved settings (voice_settings.json, realtime_settings.json).
-#: content_look_back in seconds: shortest, and the top, which means the encoder's whole trained window (1.8 s for the
-#: 100 Hz encoders every current voice uses; a 50 Hz encoder's 3 s also counts as full at the top).
-CONTENT_LOOK_BACK_RANGE = (0.1, 1.8)
+#: content_look_back in seconds: shortest (the shortest look-back the shared encoder was trained at), and the top, which
+#: means the encoder's whole trained window (1.8 s for the 100 Hz encoders every current voice uses; a 50 Hz encoder's
+#: 3 s also counts as full at the top).
+CONTENT_LOOK_BACK_RANGE = (0.3, 1.8)
 
 
 def look_back_seconds(value: float) -> float:
@@ -204,8 +205,8 @@ class EngineSettings:
     #: from male and female inputs alike it measured smoother, with onsets and syllable movement kept); a switch-off.
     vowel_smoothing: bool = True
     #: How far back (seconds, per encoder layer) the content encoder's attention looks, CONTENT_LOOK_BACK_RANGE; the top is
-    #: "full" (what the encoder was trained with). Shorter keeps long held notes from drifting noisy (the encoder learned
-    #: from speech, whose vowels are short; ADR 0004); speech measured nearly the same down to 0.5 s.
+    #: "full". Not in the apps: the shared encoder is trained to hear at 0.5 s what it hears with its whole window, and
+    #: longer only lets long held notes drift noisy (ADR 0004, 0014). Kept settable (engine.json, set_setting) for tests.
     content_look_back: float = 0.5
 
     @property
@@ -247,14 +248,14 @@ CLEANUP_DEFAULT_KEYS = (
     "hushwire_model",
     "soften_treble",
     "vowel_smoothing",
-    "content_look_back",
 )
 #: Settings that used to be saved per voice and are now global (engine.json): until engine.json has one, the voice
 #: in use at the first start after the change passes its saved value on.
 FORMERLY_PER_VOICE_KEYS = ("input_gain_db", "vowel_smoothing")
 #: engine.json's version, saved beside the settings. 2: the treble softener is off by default; a file without a version
 #: (or an older one) holds the old default, not a choice, so its value is dropped once. What is picked after that stays.
-SETTINGS_VERSION = 2
+#: 3: the content look-back left the apps, so a value saved from the old slider is dropped once (back to 0.5 s).
+SETTINGS_VERSION = 3
 
 
 def db_to_linear(db):
@@ -347,8 +348,12 @@ def load_settings(path=ENGINE_CONFIG_PATH):
     if not isinstance(saved, dict):
         return settings
     version = saved.get("settings_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 2:
+    if isinstance(version, bool) or not isinstance(version, int):
+        version = 0
+    if version < 2:
         saved.pop("soften_treble", None)
+    if version < 3:
+        saved.pop("content_look_back", None)
     for key, value in saved.items():
         if key in MODEL_SETTING_KEYS:
             continue

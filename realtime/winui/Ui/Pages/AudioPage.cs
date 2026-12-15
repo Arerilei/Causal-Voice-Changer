@@ -31,7 +31,6 @@ public sealed class AudioPage : PageBase
     readonly TextBlock _time = Build.Text("00:00 / 00:00");
     readonly SliderSetting _fileVolume;
     readonly SliderSetting _inputGain;
-    readonly SliderSetting _lookBack;
     readonly ToggleSwitch _smoothing = new() { OnContent = "", OffContent = "", MinWidth = 0 };
     readonly SliderSetting _noiseGate;
     readonly SettingRow _inputRow;
@@ -89,7 +88,6 @@ public sealed class AudioPage : PageBase
         _seek.ValueChanged += OnSeekChanged;
         _fileVolume = new SliderSetting(S.FileVolume, Num.FileVolume, SendNum);
         _inputGain = new SliderSetting(S.InputGain, Num.InputGain, SendNum);
-        _lookBack = new SliderSetting(S.LookBack, Num.ContentLookBack, SendNum);
         _noiseGate = new SliderSetting(S.NoiseGate, Num.NoiseGate, SendNum);
 
         // Each device is picked by driver, then device, then channels (Ui/DevicePicker.cs).
@@ -157,8 +155,7 @@ public sealed class AudioPage : PageBase
             .Add(_methodRow)
             .Add(_hushwireModelRow)
             .Add(new SettingRow(S.SoftenTreble, S.SoftenTrebleDetail, _treble))
-            .Add(new SettingRow(S.VowelSmoothing, S.VowelSmoothingDetail, _smoothing))
-            .Add(_lookBack.Row));
+            .Add(new SettingRow(S.VowelSmoothing, S.VowelSmoothingDetail, _smoothing)));
         Column.Children.Add(ResetRow(S.ResetCleanup, "cleanup"));
     }
 
@@ -194,7 +191,6 @@ public sealed class AudioPage : PageBase
         _fileName.Text = state.FilePath is null ? S.NoFile : Path.GetFileName(state.FilePath);
         _fileVolume.Update(settings.FileInputVolume);
         _inputGain.Update(settings.InputGainDb);
-        _lookBack.Update(settings.ContentLookBack);
         _noiseGate.Update(settings.NoiseGateDb);
 
         _inputPicker.Update(state.InputDevices, NullIfEmpty(settings.InputDevice));

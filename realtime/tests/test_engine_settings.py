@@ -130,6 +130,20 @@ class PersistenceTest(unittest.TestCase):
         save_settings(loaded, self.path)
         self.assertFalse(load_settings(self.path).soften_treble)
 
+    def test_a_look_back_saved_from_the_old_slider_is_dropped_once(self):
+        self.assertEqual(EngineSettings().content_look_back, 0.5)
+        for version in ({}, {"settings_version": 1}, {"settings_version": 2}):
+            with open(self.path, "w", encoding="utf-8") as config_file:
+                json.dump({"content_look_back": 1.8, "soften_treble": True, "block_time": 0.04, **version}, config_file)
+            loaded = load_settings(self.path)
+            self.assertEqual(loaded.content_look_back, 0.5, version)
+            self.assertEqual(loaded.block_time, 0.04)  # everything else is kept
+        self.assertTrue(loaded.soften_treble)  # version 2 already had the softener's new default
+
+        loaded.content_look_back = 1.0  # set after the update (engine.json or set_setting): that stays
+        save_settings(loaded, self.path)
+        self.assertEqual(load_settings(self.path).content_look_back, 1.0)
+
     def test_missing_or_corrupt_file_gives_defaults(self):
         self.assertEqual(load_settings(self.path), EngineSettings())
         with open(self.path, "w", encoding="utf-8") as config_file:

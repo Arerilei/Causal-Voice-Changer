@@ -71,7 +71,6 @@ pub enum Num {
     PitchBaseline,
     PitchCurveStrength,
     IndexRate,
-    ContentLookBack,
     BlockTime,
     FileVolume,
 }
@@ -93,7 +92,6 @@ impl Num {
             Num::PitchBaseline => "pitch_baseline_hz",
             Num::PitchCurveStrength => "pitch_curve_strength",
             Num::IndexRate => "index_rate",
-            Num::ContentLookBack => "content_look_back",
             Num::BlockTime => "block_time",
             Num::FileVolume => "file_input_volume",
         }
@@ -118,8 +116,6 @@ impl Num {
             Num::PitchBaseline => (50.0, 500.0, 1.0),
             Num::PitchCurveStrength => (0.0, 1.0, 0.05),
             Num::IndexRate => (0.0, 1.0, 0.05),
-            // Seconds; the top means the encoder's whole trained window (engine CONTENT_LOOK_BACK_RANGE).
-            Num::ContentLookBack => (0.1, 1.8, 0.1),
             // Whole 10 ms frames; delay is the model's 50 ms plus one block. Stored in seconds, shown in ms.
             Num::BlockTime => (0.01, 0.5, 0.01),
             Num::FileVolume => (0.0, 1.0, 0.01),
@@ -140,7 +136,7 @@ impl Num {
 
     /// Shown and typed in milliseconds, stored in seconds.
     fn is_millis(self) -> bool {
-        matches!(self, Num::BlockTime | Num::ContentLookBack)
+        matches!(self, Num::BlockTime)
     }
 
     /// The value as plain text for the edit field (no unit or sign padding).
@@ -165,9 +161,6 @@ impl Num {
         let off = text == "off" || text == fl!("off").to_lowercase();
         if matches!(self, Num::NoiseGate | Num::PitchFloor | Num::PitchCeiling | Num::IndexRate) && off {
             return Some(min);
-        }
-        if self == Num::ContentLookBack && (text == "full" || text == fl!("look-back-full").to_lowercase()) {
-            return Some(max);
         }
         // A block size is typed in ms; "0.02s" (seconds, as it used to be shown) still works.
         let typed_seconds = self.is_millis() && text.ends_with('s') && !text.ends_with("ms");
@@ -209,7 +202,6 @@ impl Num {
             Num::PitchBaseline => settings.pitch_baseline_hz,
             Num::PitchCurveStrength => settings.pitch_curve_strength,
             Num::IndexRate => settings.index_rate,
-            Num::ContentLookBack => settings.content_look_back,
             Num::BlockTime => settings.block_time,
             Num::FileVolume => settings.file_input_volume,
         }
@@ -231,7 +223,6 @@ impl Num {
             Num::PitchBaseline => &mut settings.pitch_baseline_hz,
             Num::PitchCurveStrength => &mut settings.pitch_curve_strength,
             Num::IndexRate => &mut settings.index_rate,
-            Num::ContentLookBack => &mut settings.content_look_back,
             Num::BlockTime => &mut settings.block_time,
             Num::FileVolume => &mut settings.file_input_volume,
         };
@@ -1920,12 +1911,6 @@ mod tests {
         assert_eq!(Num::PitchFloor.parse("185 Hz"), Some(185.0));
         assert_eq!(Num::PitchFloor.parse("900"), Some(500.0));
         assert_eq!(Num::PitchFloorKeep.parse("25%"), Some(0.25));
-        assert_eq!(Num::ContentLookBack.parse("500 ms"), Some(0.5));
-        assert_eq!(Num::ContentLookBack.parse("1.2s"), Some(1.2));
-        assert_eq!(Num::ContentLookBack.parse("Full"), Some(1.8));
-        assert_eq!(Num::ContentLookBack.parse("3s"), Some(1.8));
-        assert_eq!(Num::ContentLookBack.parse("20"), Some(0.1));
-        assert_eq!(Num::ContentLookBack.edit_text(0.5), "500");
     }
 
     #[test]

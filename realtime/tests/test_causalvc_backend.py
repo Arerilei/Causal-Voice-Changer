@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from engine.core import RealtimeEngine
-from engine.settings import EngineSettings
+from engine.settings import EngineSettings, look_back_seconds
 from infer import causalvc_backend
 from tools.model_registry import discover_models
 from tools.wav_recorder import WavRecorder
@@ -86,9 +86,15 @@ class CausalVCBackendTest(unittest.TestCase):
 
         self.assertTrue(np.isfinite(output).all())
         self.assertGreater(float(np.abs(output[RATE:]).max()), 1e-3)
-        # Same blocks straight through a second backend: identical up to the
+        # Same blocks straight through a second backend at the engine's look-back: identical up to the
         # random noise in the model's excitation, so compare the envelopes.
-        direct = causalvc_backend.CausalVC(0, str(model.model_path), device, cuda_graphs=engine.settings.cuda_graphs)
+        direct = causalvc_backend.CausalVC(
+            0,
+            str(model.model_path),
+            device,
+            cuda_graphs=engine.settings.cuda_graphs,
+            content_look_back=look_back_seconds(engine.settings.content_look_back),
+        )
         direct.warm(block)  # as the engine does: with a CUDA graph the stream starts from recorded silence
         reference = torch.cat(
             [
