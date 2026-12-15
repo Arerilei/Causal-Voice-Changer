@@ -297,7 +297,7 @@ static class S
     public const string HushwireModel = "Hushwire model";
     public const string HushwireModelDetail = "Larger models remove noise more thoroughly and use more CPU; the delay is the same. Switching takes effect right away. A model that isn't downloaded yet is fetched with Download model\u2026 above.";
     public static readonly string[] HushwireModelLabels = ["c10 (lightest)", "c20 (default)", "c50", "c100 (most thorough)"];
-    public const string DenoiseHushwireReady = "Strongest cleanup, keeps the voice natural. Adds about 31 ms of delay.";
+    public const string DenoiseHushwireReady = "Strongest cleanup, keeps the voice natural. Adds about 11 ms of delay.";
     public const string DenoiseHushwireNeedsDownload = "Hushwire's model comes from Amazon and is downloaded once, after you accept. Until then your mic isn't denoised.";
     public const string DenoiseHushwireDownloading = "Downloading Hushwire's model\u2026";
     public const string DenoiseHushwireFailed = "Hushwire's model could not be downloaded. Check your connection and try again.";

@@ -56,8 +56,9 @@ run voices on the processor: set Chunk to 60 ms or more.
   and much steadier (an RTX 5050 converts a 20 ms chunk in 4.4 ms instead of
   9.7 ms). Turn it off if a graphics card converts wrongly or not at all with it.
 - **Input noise reduction**: [Hushwire](https://github.com/mojowozo/Hushwire)
-  (Amazon Voice Focus; the default, strongest, adds about 31 ms) or RNNoise
-  (lighter, no added delay: it runs inside the voice's own lookahead).
+  (Amazon Voice Focus; the default, strongest, adds about 11 ms) or RNNoise
+  (lighter, no added delay). Both run inside the voice's own lookahead, which
+  hides 20 ms of their delay.
   Hushwire's model is Amazon's and isn't included: the app asks before
   downloading it once from Amazon, and shares it with the Hushwire plugin if
   that's installed.

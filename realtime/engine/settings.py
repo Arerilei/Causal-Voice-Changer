@@ -26,7 +26,7 @@ INPUT_SOURCES = ("microphone", "file")
 RECORDING_MODES = ("separate", "mix", "stereo")
 #: Output-level indicator targets (tools/loudness.py TARGETS_LUFS).
 LOUDNESS_TARGETS = ("voice_chat", "streaming")
-#: Input noise reduction: Hushwire (Amazon Voice Focus, ~31 ms) or RNNoise (20 ms).
+#: Input noise reduction: Hushwire (Amazon Voice Focus, ~31 ms, 20 of them inside the voice's lookahead) or RNNoise (20 ms, all inside it).
 INPUT_DENOISE_METHODS = ("hushwire", "rnnoise")
 #: Hushwire's model sizes (tools.hushwire.VARIANTS), lightest first.
 HUSHWIRE_MODELS = ("c10", "c20", "c50", "c100")

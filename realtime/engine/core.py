@@ -120,6 +120,8 @@ BACKLOG_MARGIN_SECONDS = 0.010
 BACKLOG_SILENCE_PEAK = 1e-3
 #: Linear ramp applied to the first kept block after dropping non-zero silence (2 ms at 48 kHz).
 BACKLOG_RAMP_SAMPLES = 96
+#: Raw input kept for a denoiser whose delay is longer than the voice's lookahead can hide (50 ms at 48 kHz).
+RAW_HISTORY_SAMPLES = 2400
 #: Smooth cosine crossfade applied on the first block after hot-swapping voices (10 ms at 48 kHz).
 SWAP_FADE_SAMPLES = 480
 #: Without Fast GPU replay, the share of a chunk's length its conversion may take before the chunk
@@ -276,6 +278,8 @@ class RealtimeEngine:
         self.active_denoise_delay = 0.0
         self.active_denoise_reported_delay = 0.0
         self.parallel_denoise_active = False
+        #: How late the voice hears the raw mic while the denoiser runs in its lookahead, in samples (parallel_hold).
+        self.raw_hold = 0
         #: Denoisers built for the current stream, by method (switching back keeps their state).
         self.denoisers = {}
         self.denoise_lock = threading.RLock()
@@ -1427,13 +1431,13 @@ class RealtimeEngine:
                     self.delay_time += voice.delay_seconds - old.delay_seconds
                     with self.__dict__.setdefault("denoise_lock", threading.RLock()):
                         active = getattr(self, "active_denoiser", None)
-                        method = getattr(self, "active_denoise_method", None)
                         delay = getattr(self, "active_denoise_delay", 0.0)
                         prev_reported = getattr(self, "active_denoise_reported_delay", 0.0)
-                        parallel = active is not None and self.can_parallel_denoise(method, delay, voice)
-                        reported = 0.0 if parallel else delay
+                        hold = self.parallel_hold(delay, voice) if active is not None else None
+                        reported = delay if hold is None else hold / self.samplerate
                         self.delay_time += reported - prev_reported
-                        self.parallel_denoise_active = parallel
+                        self.parallel_denoise_active = hold is not None
+                        self.raw_hold = hold or 0
                         self.active_denoise_reported_delay = reported
         except Exception as error:
             raise EngineError(
@@ -1478,6 +1482,8 @@ class RealtimeEngine:
         self.active_denoise_delay = 0.0
         self.active_denoise_reported_delay = 0.0
         self.parallel_denoise_active = False
+        self.raw_hold = 0
+        self.raw_history = np.zeros(RAW_HISTORY_SAMPLES, dtype=np.float32)
         self.denoisers = {}
         self.treble_softener = None  # refresh_treble_softener builds this stream's
         self.formant_shifter = None  # refresh_formant_shifter builds this stream's
@@ -2123,17 +2129,28 @@ class RealtimeEngine:
         """Built denoisers are kept per method, and per model for Hushwire, so switching back is instant."""
         return f"hushwire:{self.settings.hushwire_model}" if method == "hushwire" else method
 
-    def can_parallel_denoise(self, method, delay, voice=None):
-        """True when this denoiser's delay can be absorbed inside the voice's lookahead (zero added latency)."""
+    def parallel_hold(self, delay, voice=None):
+        """Samples to hold the raw mic back so this denoiser runs inside the voice's lookahead, or None when it can't.
+
+        The voice's content encoder and pitch tracker hear the raw mic; the rest hears the cleaned one, which has to
+        be exactly ``parallel_clean_shift`` frames behind it. RNNoise's delay is that long, so it holds nothing back
+        and adds nothing; Hushwire's is 539 samples longer, so it adds those 11 ms instead of its whole 31."""
         if self.function != "vc" or self.samplerate != 48000:
-            return False
+            return None
         if os.environ.get("CAUSALVC_PARALLEL_DENOISE", "1") in ("0", "off", "false"):
-            return False
-        if method != "rnnoise" or delay <= 0.0:
-            return False
+            return None
         v = self.voice if voice is None else voice
         shift = int(getattr(v, "parallel_clean_shift", 0))
-        return shift > 0 and round(delay * self.samplerate) == 480 * shift
+        hold = round(delay * self.samplerate) - 480 * shift
+        return hold if shift > 0 and 0 <= hold <= RAW_HISTORY_SAMPLES else None
+
+    def held_raw(self, indata, hold):
+        """The raw mic ``hold`` samples late, as long as ``indata``. Called for every block, so that the audio held
+        back is there from the first block a denoiser needs it."""
+        history = np.concatenate([self.raw_history, indata])
+        self.raw_history = history[-RAW_HISTORY_SAMPLES:].copy()
+        end = history.shape[0] - hold
+        return history[end - indata.shape[0] : end]
 
     def refresh_denoiser(self):
         """Use the input denoiser the settings ask for, keeping the reported delay in step."""
@@ -2156,19 +2173,22 @@ class RealtimeEngine:
                     key = None
                 if key is None:
                     denoiser, delay = chosen or (None, 0.0)
-                    parallel = (denoiser is not None) and self.can_parallel_denoise(method, delay)
-                    reported_delay = 0.0 if parallel else delay
+                    hold = self.parallel_hold(delay) if denoiser is not None else None
+                    parallel = hold is not None
+                    reported_delay = hold / self.samplerate if parallel else delay
                     if denoiser is self.active_denoiser and parallel == self.parallel_denoise_active:
                         return
                     self.delay_time += reported_delay - self.active_denoise_reported_delay
                     self.active_denoiser, self.active_denoise_delay = denoiser, delay
                     self.active_denoise_method = method if denoiser is not None else None
                     self.parallel_denoise_active = parallel
+                    self.raw_hold = hold or 0
                     self.active_denoise_reported_delay = reported_delay
                     names = {"rnnoise": "RNNoise", "hushwire": f"Hushwire (Amazon Voice Focus, {self.settings.hushwire_model})"}
                     if denoiser is not None:
                         if parallel:
-                            printt("Input noise reduction: %s, 0 ms added (parallel in model lookahead)", names[method])
+                            printt("Input noise reduction: %s, %d ms added (the rest of its %d ms runs in the voice's lookahead)",
+                                   names[method], round(reported_delay * 1000), round(delay * 1000))
                         else:
                             printt("Input noise reduction: %s, %d ms", names[method], round(delay * 1000))
                     elif self.settings.input_denoise:
@@ -2268,6 +2288,8 @@ class RealtimeEngine:
         with self.__dict__.setdefault("denoise_lock", threading.RLock()):
             denoiser = self.active_denoiser
             parallel = bool(denoiser is not None and getattr(self, "parallel_denoise_active", False))
+            hold = self.raw_hold if parallel else 0
+        raw = self.held_raw(indata, hold)
         self._last_ingest_parallel = parallel
         if denoiser is None:
             gated = gate.process(indata, settings.noise_gate_db)
@@ -2277,7 +2299,7 @@ class RealtimeEngine:
         denoised = gate.process(denoiser.process(indata), settings.noise_gate_db)
         self.input_wav_denoise[-self.block_frame :] = torch.from_numpy(denoised).to(self.config.device)
         if parallel:
-            self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(self.config.device)
+            self.input_wav[-raw.shape[0] :] = torch.from_numpy(raw).to(self.config.device)
             self._input_gate_gains = torch.from_numpy(gate.last_frame_gains).to(self.config.device)
         return True
 
