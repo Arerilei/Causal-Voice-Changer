@@ -2206,7 +2206,7 @@ class RealtimeEngine:
             if shifter is None:
                 self.formant_shifter = FormantShifter(shift, self.samplerate)
                 self.delay_time += FORMANT_SHIFTER_DELAY
-                printt("Formant shift: %+.1f st (15 ms)", shift)
+                printt("Formant shift: %+.1f st (%d ms)", shift, round(FORMANT_SHIFTER_DELAY * 1000))
             else:
                 shifter.set_shift(shift)
         elif shifter is not None:

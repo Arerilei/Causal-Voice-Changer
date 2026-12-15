@@ -39,7 +39,7 @@ section-voice = 声
 pitch = ピッチ（半音）
 pitch-detail = 声をどれだけ高く/低くするか。+12 で 1 オクターブ上がります。下の「ピッチ合わせ」で目安を提案できます。
 formant-shift = フォルマント（半音）
-formant-shift-detail = 音程を変えずに出力の声道共鳴をずらします。上げると明るく軽めに、下げると太く深めの声質になります。0 でオフ（有効時は遅延が 15 ms 増えます）。
+formant-shift-detail = 音程を変えずに出力の声道共鳴をずらします。上げると明るく軽めに、下げると太く深めの声質になります。0 でオフ（有効時は遅延が 5 ms 増えます）。
 pitch-advanced = ピッチの詳細設定
 pitch-advanced-detail = 出力ピッチ = あなたのピッチ × 上のシフト + オフセット（Hz）。低音の下限やピークの上限も設定できます。ほとんどの声では不要です。オフセット: { $offset }、下限: { $floor }、上限: { $ceiling }。
 pitch-advanced-show = 表示

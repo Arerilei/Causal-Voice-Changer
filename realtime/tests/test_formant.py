@@ -71,6 +71,7 @@ class FormantShifterTest(unittest.TestCase):
         audio = formant_vowel(0.4)
         out = stream(audio, 0.0)
         self.assertEqual(DELAY, OVERLAP)
+        self.assertAlmostEqual(DELAY_SECONDS, 0.005, places=6)
         np.testing.assert_allclose(out[DELAY:], audio[:-DELAY], atol=1e-6)
         np.testing.assert_array_equal(out[:DELAY], 0.0)
 
@@ -119,8 +120,62 @@ class FormantShifterTest(unittest.TestCase):
         audio = formant_vowel(0.4)
         ref = stream(audio, +2.0, block=960)
         np.testing.assert_allclose(ref, stream(audio, +2.0, block=480), atol=1e-6)
+        np.testing.assert_allclose(ref, stream(audio, +2.0, block=240), atol=1e-6)
         np.testing.assert_allclose(ref, stream(audio, +2.0, block=1920), atol=1e-6)
         np.testing.assert_allclose(ref, stream(audio, +2.0, block=HOP), atol=1e-6)
+
+    def test_live_slew_is_block_size_invariant(self):
+        audio = formant_vowel(0.4)
+
+        def run_slew(block):
+            shifter = FormantShifter(-2.0)
+            out = []
+            for start in range(0, len(audio), block):
+                if start == 4800:
+                    shifter.set_shift(+3.0)
+                elif start == 9600:
+                    shifter.set_shift(0.0)
+                out.append(shifter.process(audio[start : start + block]))
+            return np.concatenate(out)
+
+        ref = run_slew(480)
+        np.testing.assert_allclose(ref, run_slew(HOP), atol=1e-6)
+        np.testing.assert_allclose(ref, run_slew(960), atol=1e-6)
+
+    def test_low_and_mid_voices_keep_high_harmonic_snr_and_accuracy(self):
+        # Pitches 97, 130, 230 Hz avoid integer divisors of the 600 Hz (80-sample) hop rate so
+        # the first three hop-rate sidebands fall outside the +-12 Hz harmonic mask.
+        for f0 in (97.0, 130.0, 230.0):
+            n = round(0.8 * SAMPLE_RATE)
+            t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+            ks = np.arange(1, int(8000.0 // f0) + 1)
+            formants = ((600.0, 90.0, 1.0), (1800.0, 140.0, 0.7), (2800.0, 180.0, 0.3))
+            amps = np.array([
+                (sum(g / (1 + ((k * f0 - c) / bw) ** 2) for c, bw, g in formants) + 0.02) / np.sqrt(k * f0 / 100.0)
+                for k in ks
+            ])
+            sig = (amps[:, None] * np.cos(2.0 * np.pi * ks[:, None] * f0 * t)).sum(0)
+            sig = (0.25 * sig / (np.max(np.abs(sig)) + 1e-12)).astype(np.float32)
+            out = stream(sig, +4.0, block=480)[DELAY + 9600 : DELAY + 28800].astype(np.float64)
+            spec = np.abs(np.fft.rfft(out * np.hanning(len(out)))) ** 2
+            freqs = np.fft.rfftfreq(len(out), 1.0 / SAMPLE_RATE)
+            df = freqs[1] - freqs[0]
+            harm = np.zeros_like(freqs, dtype=bool)
+            for k in ks:
+                harm |= np.abs(freqs - k * f0) <= max(3.5 * df, 12.0)
+            band = (freqs >= 60.0) & (freqs <= 8000.0)
+            snr = 10.0 * np.log10(float(spec[band & harm].sum()) / max(float(spec[band & ~harm].sum()), 1e-18))
+            self.assertGreater(snr, 33.0, f"F0={f0} Hz harmonic SNR too low: {snr:.1f} dB")
+
+        # Low-voice (97 Hz) ideal-shift harmonic accuracy check (cycle > 6.67 ms synthesis window).
+        f0_low, formants = 97.0, ((800.0, 90.0, 1.0), (1200.0, 110.0, 0.6), (2500.0, 160.0, 0.25))
+        dry, ks, _ = shifted_vowel(0.0, 0.6, f0_low, formants, floor=0.01, shape="speech")
+        for shift in (+4.0, -4.0):
+            _, _, ideal_db = shifted_vowel(shift, 0.6, f0_low, formants, floor=0.01, shape="speech")
+            got = harmonic_levels(stream(dry, shift)[DELAY + 9600 : DELAY + 24000], f0_low, ks)
+            err = got - ideal_db
+            rms = float(np.sqrt(np.mean((err - err.mean()) ** 2)))
+            self.assertLess(rms, 3.0, f"97 Hz {shift:+} st: {rms:.2f} dB off ideal shift")
 
     def test_silence_stays_silent(self):
         zeros = np.zeros(960 * 5, dtype=np.float32)
