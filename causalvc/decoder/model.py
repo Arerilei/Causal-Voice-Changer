@@ -1122,6 +1122,7 @@ class Decoder(nn.Module):
         content_hz: int | None = None,
         voicing: torch.Tensor | None = None,
         env: torch.Tensor | None = None,
+        loud_fast: torch.Tensor | None = None,
     ):
         """content [B, T/2, C] at 50 Hz (or [B, T, C] at 100 Hz); f0 (Hz, 0 unvoiced) and loud (dB) [B, T]
         at 100 Hz; spk [B]. Returns hidden [B, D, T] and speaker vector."""
@@ -1157,7 +1158,8 @@ class Decoder(nn.Module):
         if "h" in self.smooth_in:
             x = (x + F.pad(x, (1, 0), mode="replicate")[..., :-1]) / 2
         if "g" in self.smooth_in:
-            x = gate_hidden(x, f0[:, : x.shape[-1]], loud[:, : x.shape[-1]])
+            lf = None if loud_fast is None else loud_fast[:, : x.shape[-1]]
+            x = gate_hidden(x, f0[:, : x.shape[-1]], loud[:, : x.shape[-1]], loud_fast=lf)
         return x, g
 
     def generate(self, h: torch.Tensor, g: torch.Tensor, excitation: torch.Tensor, reg: torch.Tensor | None = None,
@@ -1236,12 +1238,15 @@ def _ps_idx(device: torch.device) -> torch.Tensor:
     return buf
 
 
-def pitch_sync_loudness(wav: torch.Tensor, raw_f0: torch.Tensor, prepadded: bool = False) -> torch.Tensor:
-    """Causal pitch-synchronous RMS in dB [B, T] over the fewest whole glottal cycles that cover a 10 ms frame:
-    one cycle (SR / raw_f0) below 100 Hz, two at 100-200 Hz, three at 200-300 Hz, and so on, so glottal pulses never
-    beat against the frame clock (a fixed 10 ms window holds 1.1 cycles at 110 Hz and flickers between one pulse and
-    two), with zero multi-frame IIR lag on fast speech. Exact 10 ms (FRAME) when unvoiced. When `prepadded=True`,
-    `wav` carries `PS_LOOKBACK` lead samples."""
+def pitch_sync_loudness(
+    wav: torch.Tensor, raw_f0: torch.Tensor, prepadded: bool = False, nearest: bool = False
+) -> torch.Tensor:
+    """Causal pitch-synchronous RMS in dB [B, T] over whole glottal cycles: by default (`nearest=False`), the fewest
+    whole cycles that cover a 10 ms frame (one cycle below 100 Hz, two at 100-200 Hz, three at 200-300 Hz, ...), so
+    glottal pulses never beat against the frame clock while matching trained decoder loudness. With `nearest=True`,
+    uses the nearest integer number of cycles to 10 ms (min 1 cycle: one cycle at 100-150 Hz = 6.7-10 ms, zero overlap
+    into the previous frame) so fast voiced flaps aren't smeared across two frames while steady vowels stay beat-free.
+    Exact 10 ms (FRAME) when unvoiced. When `prepadded=True`, `wav` carries `PS_LOOKBACK` lead samples."""
     max_w = FRAME + PS_LOOKBACK
     if prepadded:
         n = (wav.shape[1] - PS_LOOKBACK) // FRAME
@@ -1251,8 +1256,10 @@ def pitch_sync_loudness(wav: torch.Tensor, raw_f0: torch.Tensor, prepadded: bool
         x = F.pad(wav[:, : n * FRAME].float(), (PS_LOOKBACK, 0)).unfold(1, max_w, FRAME)
     f = raw_f0[:, :n].float()
     cycle = SR / f.clamp_min(33.4)
-    whole = torch.ceil(FRAME / cycle - 1e-4) * cycle  # the fewest whole cycles covering FRAME (<= FRAME + one cycle)
-    period = torch.where(f > 0, whole, torch.full_like(f, float(FRAME))).clamp(float(FRAME), float(max_w))
+    cycles = torch.round(FRAME / cycle).clamp_min(1.0) if nearest else torch.ceil(FRAME / cycle - 1e-4)
+    whole = cycles * cycle
+    min_w = 1.0 if nearest else float(FRAME)
+    period = torch.where(f > 0, whole, torch.full_like(f, float(FRAME))).clamp(min_w, float(max_w))
     w = (_ps_idx(wav.device) - (float(max_w) - period[..., None]) + 1.0).clamp(0.0, 1.0)
     denom = w.sum(dim=-1, keepdim=True).clamp_min(1.0)
     mean = (x * w).sum(dim=-1, keepdim=True) / denom
@@ -1262,26 +1269,46 @@ def pitch_sync_loudness(wav: torch.Tensor, raw_f0: torch.Tensor, prepadded: bool
 
 HIDDEN_GATE = 0.5  # weight of the previous hidden frame on steady voiced frames (smooth_in "g")
 HIDDEN_GATE_DB = 3.0  # loudness step (dB) between two frames above which the gate stays shut
+HIDDEN_GATE_FAST_CONFIRM_DB = 1.5  # minimum 2-cycle loudness step (dB) to confirm a fast nearest-cycle transient
 
 
-def gate_hidden(h: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor, prev: tuple | None = None,
-                alpha: float = HIDDEN_GATE) -> torch.Tensor:
+def gate_hidden(
+    h: torch.Tensor,
+    f0: torch.Tensor,
+    loud: torch.Tensor,
+    prev: tuple | None = None,
+    alpha: float = HIDDEN_GATE,
+    loud_fast: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Gated causal smoothing (smooth_in "g"): h [B, D, T] -> h_t + w (h_{t-1} - h_t), with w = ``alpha`` where frames
     t and t-1 are both voiced (f0 > 0) and their loudness (dB, [B, T]) differs by less than HIDDEN_GATE_DB, else 0.
-    It steadies held vowels, where frame-to-frame jitter is heard as roughness (front vowels most), and leaves
-    consonants, onsets and voicing edges as they are. h_{t-1} is the unsmoothed frame, so a stream needs only the
-    last one: ``prev`` = (h [B, D, 1], f0 [B, 1], loud [B, 1]) before the first frame (None: the first frame is kept).
-    ``alpha`` may be a 0-d tensor; at 0 h comes back unchanged."""
+    When ``loud_fast`` (nearest-cycle pitch-sync loudness) is also provided, a fast step >= HIDDEN_GATE_DB confirmed
+    by ``loud`` moving >= HIDDEN_GATE_FAST_CONFIRM_DB also shuts the gate: this catches fast voiced flaps smeared under
+    HIDDEN_GATE_DB by the 2-cycle window at 100-150 Hz without tripping on alternating-pulse creak (where 1-cycle
+    loudness strobes while 2-cycle loudness stays flat). h_{t-1} is the unsmoothed frame, so a stream needs only the
+    last one: ``prev`` = (h [B, D, 1], f0 [B, 1], loud [B, 1][, loud_fast [B, 1]]) before the first frame (None: the
+    first frame is kept). ``alpha`` may be a 0-d tensor; at 0 h comes back unchanged."""
     if prev is None:
         hp = torch.cat([h[..., :1], h[..., :-1]], -1)
         fp = torch.cat([torch.zeros_like(f0[:, :1]), f0[:, :-1]], 1)
         lp = torch.cat([loud[:, :1], loud[:, :-1]], 1)
+        lfp = None if loud_fast is None else torch.cat([loud_fast[:, :1], loud_fast[:, :-1]], 1)
     else:
         hp = torch.cat([prev[0].to(h.dtype), h[..., :-1]], -1)
         fp = torch.cat([prev[1].to(f0.dtype), f0[:, :-1]], 1)
         lp = torch.cat([prev[2].to(loud.dtype), loud[:, :-1]], 1)
+        if loud_fast is not None:
+            assert len(prev) >= 4, "prev must include loud_fast when loud_fast is provided"
+            lfp = torch.cat([prev[3].to(loud_fast.dtype), loud_fast[:, :-1]], 1)
+        else:
+            lfp = None
     alpha = alpha.to(h.dtype) if torch.is_tensor(alpha) else alpha  # a tensor strength (a recorded graph's) keeps h's type
-    w = ((f0 > 0) & (fp > 0) & ((loud.float() - lp.float()).abs() < HIDDEN_GATE_DB)).to(h.dtype) * alpha
+    d_loud = (loud.float() - lp.float()).abs()
+    steady = d_loud < HIDDEN_GATE_DB
+    if lfp is not None:
+        d_fast = (loud_fast.float() - lfp.float()).abs()
+        steady = steady & ((d_fast < HIDDEN_GATE_DB) | (d_loud < HIDDEN_GATE_FAST_CONFIRM_DB))
+    w = ((f0 > 0) & (fp > 0) & steady).to(h.dtype) * alpha
     return h + w[:, None] * (hp - h)
 
 

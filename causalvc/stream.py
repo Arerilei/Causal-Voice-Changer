@@ -469,6 +469,7 @@ class StreamingVC:
         self.f0 = torch.zeros(HIST, device=d)
         self.voicing = torch.zeros(HIST, device=d)
         self.loud = torch.full((HIST,), -100.0, device=d)
+        self.loud_fast = torch.full((HIST,), -100.0, device=d)
         self.tone = torch.zeros(HIST, 2, device=d)
         self.exc = torch.zeros(self.dec.source.channels, HIST * FRAME, device=d)
         self.phase = torch.zeros(1, dtype=torch.float64, device=d)
@@ -588,6 +589,7 @@ class StreamingVC:
         assert start_s >= 0, "StreamingVC window is too short for pitch_sync_loudness lookback"
         end_s = int(frames[-1].item() + 1) * FRAME
         loud = pitch_sync_loudness(self.buf[None, start_s:end_s], raw_f0[None], prepadded=True)[0]
+        loud_fast = pitch_sync_loudness(self.buf[None, start_s:end_s], raw_f0[None], prepadded=True, nearest=True)[0]
 
         use_v = self.dec.expressive
         use_ap = bool(self.dec.source.aper)
@@ -658,6 +660,7 @@ class StreamingVC:
         self.f0 = torch.cat([self.f0[m:], f0])
         self.voicing = torch.cat([self.voicing[m:], v])
         self.loud = torch.cat([self.loud[m:], loud])
+        self.loud_fast = torch.cat([self.loud_fast[m:], loud_fast])
         if self.dec.tone is not None:
             tn_new, self.tone_state = normalize_tone(tone(self.buf[None])[0, frames], loud, raw_f0, self.tone_state, self.tone_ref)
             self.tone = torch.cat([self.tone[m:], tn_new])
@@ -680,7 +683,13 @@ class StreamingVC:
         if "h" in dec.smooth_in:  # as Decoder.features does
             x = (x + torch.nn.functional.pad(x, (1, 0), mode="replicate")[..., :-1]) / 2
         if self.hidden_gate:
-            x = gate_hidden(x, self.f0[None, : x.shape[-1]], self.loud[None, : x.shape[-1]], alpha=self.hidden_gate)
+            x = gate_hidden(
+                x,
+                self.f0[None, : x.shape[-1]],
+                self.loud[None, : x.shape[-1]],
+                alpha=self.hidden_gate,
+                loud_fast=self.loud_fast[None, : x.shape[-1]],
+            )
         k, a = m + GEN, dec.lookahead + self.late  # the last `a` frames still lack their future input or excitation
         end = x.shape[-1] - a
         e = self.late  # the excitation buffer runs this many frames behind the features
