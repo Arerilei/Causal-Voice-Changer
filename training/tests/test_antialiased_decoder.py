@@ -214,7 +214,8 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 "aper": True, "breath_bands": "high", "steady_breath": True, "vowel_breath": True, "breath_cap": 8.0,
                 "breath_flat": 0.015, "aa_ups_keep_hz": 5700, "s_aug": 0.6}))
             for decorr in ("10", "0"):
-                with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
+                with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main), \
+                        patch.object(build, "voice_pitch", return_value=None):
                     build.sys.argv = ["build.py", "--name", "TestAir", "--audio", str(audio), "--base", str(base_dir),
                                       "--decorr", decorr, "--restart"]
                     build.main()
@@ -234,27 +235,37 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             # A v4.5 base (keep 5300, no taps): the voice trains with the base's filter; the app tightens it at load.
             base_args = json.loads((base_dir / "args.json").read_text())
             (base_dir / "args.json").write_text(json.dumps({**base_args, "aa_ups_keep_hz": 5300}))
-            with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
+            with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main), \
+                    patch.object(build, "voice_pitch", return_value=250.0):
                 build.sys.argv = ["build.py", "--name", "TestV45", "--audio", str(audio), "--base", str(base_dir), "--restart"]
                 build.main()
             argv4 = captured["argv"]
             self.assertEqual(argv4[argv4.index("--aa-ups-keep-hz") + 1], "5300")
             self.assertNotIn("--aa-ups-taps", argv4)
-            self.assertEqual(argv4[argv4.index("--up0-box") + 1], "10")  # new v4.5 voices smooth the first upsampler
+            self.assertEqual(argv4[argv4.index("--up0-box") + 1], "10")  # new high v4.5 voices smooth the first upsampler
 
-            def run(*extra, resume=None):
+            def run(*extra, resume=None, pitch=250.0):
                 captured.clear()
                 with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main), \
                         patch.object(build, "checkpoint_info", return_value=resume), \
-                        patch.object(build, "base_for_resume", return_value=base_dir):
+                        patch.object(build, "base_for_resume", return_value=base_dir), \
+                        patch.object(build, "voice_pitch", return_value=pitch) as measured, \
+                        patch("builtins.print") as said:
                     build.sys.argv = ["build.py", "--name", "TestV45", "--audio", str(audio), "--base", str(base_dir), *extra]
                     build.main()
+                run.measured, run.said = measured.called, " ".join(str(c.args) for c in said.call_args_list)
                 return captured["argv"]
 
+            self.assertNotIn("--up0-box", run("--restart", pitch=100.0))  # a low voice: its sidebands sit by the harmonics
+            self.assertIn("--up0-box", run("--restart", pitch=None))  # no pitch found: as for a high voice
             self.assertNotIn("--up0-box", run("--restart", "--up0-box", "0"))
+            self.assertFalse(run.measured)  # an explicit choice needs no measure
             resumed = run(resume=(100, {"aa_ups_keep_hz": 5300}))
             self.assertIn("--resume", resumed)
             self.assertNotIn("--up0-box", resumed)  # a half-built voice carries on as it began
+            self.assertIn("start over", run.said)  # and a high one is told how to get it
+            run(resume=(100, {"aa_ups_keep_hz": 5300}), pitch=100.0)
+            self.assertNotIn("start over", run.said)  # a low one would gain nothing
             argv5 = run(resume=(100, {"aa_ups_keep_hz": 5300, "up0_box": 10}))
             self.assertIn("--resume", argv5)
             self.assertEqual(argv5[argv5.index("--up0-box") + 1], "10")
@@ -486,6 +497,60 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         from causalvc.decoder.filters import effective_cfg
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 5300}), effective_cfg({**cfg, "aa_ups_keep_hz": 5000, "aa_ups_taps": 128}))
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 4800, "aa_ups_taps": 128})["aa_ups_keep_hz"], 4800)
+
+    def test_up0_box_follows_the_voices_pitch_and_a_resumed_voice_keeps_its_recipe(self):
+        from unittest.mock import patch
+
+        from causalvc import build, upgrades
+
+        v45, v5 = {"aa_ups_keep_hz": 5300}, {"aa_ups_keep_hz": 5300, "silu": True}
+        old = upgrades.LESS_GRAIN_RECIPE - 1
+        with patch("builtins.print"):
+            self.assertEqual(build.up0_box_choice(None, v45, None, lambda: 270.0), (10, upgrades.RECIPE))
+            self.assertEqual(build.up0_box_choice(None, v45, None, lambda: build.UP0_BOX_MIN_HZ), (10, upgrades.RECIPE))
+            self.assertEqual(build.up0_box_choice(None, v45, None, lambda: 149.0), (0, upgrades.RECIPE))
+            self.assertEqual(build.up0_box_choice(None, v45, None, lambda: None), (10, upgrades.RECIPE))
+            self.assertEqual(build.up0_box_choice(0, v45, None, lambda: 270.0), (0, upgrades.RECIPE))
+            # a run begun before this change: a high one still reads as built before it (the app offers the rebuild)
+            self.assertEqual(build.up0_box_choice(None, v45, {"aa_ups_keep_hz": 5300}, lambda: 270.0), (0, old))
+            self.assertEqual(build.up0_box_choice(None, v45, {"aa_ups_keep_hz": 5300}, lambda: 100.0), (0, upgrades.RECIPE))
+            self.assertEqual(build.up0_box_choice(None, v45, {"aa_ups_keep_hz": 5300, "up0_box": 10}, lambda: 100.0),
+                             (10, upgrades.RECIPE))
+            for base in (v5, {}):  # v5 and v4: nothing to measure
+                self.assertEqual(build.up0_box_choice(None, base, None, lambda: self.fail("measured")), (0, upgrades.RECIPE))
+        self.assertEqual(upgrades.build_record(old), {"recipe": old})
+
+    def test_the_voices_pitch_reads_the_left_channel_within_its_budget_past_unreadable_files(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import numpy as np
+        import soundfile as sf
+
+        from causalvc import build, pitch
+
+        heard = []
+
+        class FakeRmvpe:  # "pitch" = 100 Hz + 1000 x the level it hears, one value per 10 ms
+            def __init__(self, device):
+                pass
+
+            def __call__(self, x16):
+                heard.append(x16.shape[-1])
+                return torch.full((1, x16.shape[-1] // 160), 100.0 + 1000.0 * float(x16.abs().mean()))
+
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(3):  # the target on the left, the right channel silent
+                sf.write(f"{d}/clip{i}.wav", np.stack([np.full(48000, 0.2), np.zeros(48000)], 1).astype(np.float32), 48000)
+            open(f"{d}/._clip1.wav", "wb").write(b"not audio")
+            with patch.object(pitch, "Rmvpe", FakeRmvpe):
+                found = build.voice_pitch(d, "cpu", seconds=2.0)
+                self.assertAlmostEqual(found, 300.0, delta=15.0)  # the left channel's level, not the mix's (200)
+                self.assertEqual(sum(heard), 32000)  # 2 s at 16 kHz, then it stops
+                for f in Path(d).glob("clip*.wav"):
+                    f.unlink()
+                self.assertIsNone(build.voice_pitch(d, "cpu"))  # nothing readable: no pitch
 
     def test_up0_box_nulls_the_first_upsamplers_100_hz_ripple_and_survives_the_load_time_retune(self):
         cfg = dict(channels=64, dim=48, bands=4, glide="next", exc="bandlimit", smooth_in="p", content_hz=100,

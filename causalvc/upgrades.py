@@ -12,7 +12,8 @@ Two other kinds of entry need no recipe:
 - "older_base": a voice whose decoder was laid out differently from the current base's (an older base),
   told apart by a few architecture settings only (ARCH_KEYS), so a voice built with optional extras on the
   current base is not flagged.
-- "less_grain": a v4.5 voice built before builds smoothed its decoder's first upsampler (`stage0_ripple`).
+- "less_grain": a v4.5 voice (`stage0_ripple`) built before recipe 2, when builds began smoothing the decoder's first
+  upsampler for voices high enough to gain from it.
 
 Improvements every voice gets without doing anything (runtime changes) are not listed here.
 
@@ -30,7 +31,11 @@ from causalvc import voice as voice_files
 
 #: The build recipe new voices are made with. Raise it (and add an entry to REBUILDS) when a change to
 #: the base or the build is worth a rebuild of existing voices.
-RECIPE = 1
+RECIPE = 2
+
+#: The recipe from which v4.5 voices high enough to gain from it smooth the decoder's first upsampler
+#: (causalvc.build.up0_box_choice); shown as LESS_GRAIN on older v4.5 voices only, so it has no REBUILDS entry.
+LESS_GRAIN_RECIPE = 2
 
 #: What a rebuild brings, by the recipe that brought it. Plain words, no numbers.
 REBUILDS: list[dict] = []
@@ -45,8 +50,8 @@ UPDATES = [
 
 LESS_GRAIN = {
     "id": "less_grain",
-    "en": "Less grain: a rebuild removes a faint buzz around the voice's harmonics",
-    "ja": "ざらつきの軽減。作り直すと、声の倍音に混じるかすかなノイズが抑えられます",
+    "en": "Less grain on higher voices: a rebuild removes a faint buzz around the voice's harmonics",
+    "ja": "高めの声で、ざらつきを軽減。作り直すと、声の倍音に混じるかすかなノイズが抑えられます",
 }
 
 OLDER_BASE = {
@@ -96,9 +101,10 @@ def stage0_ripple(cfg: dict) -> bool:
         and not (cfg.get("snake") or cfg.get("silu"))
 
 
-def build_record() -> dict:
-    """What a new voice file records about its build (no paths: voice files travel)."""
-    return {"recipe": RECIPE}
+def build_record(recipe: int | None = None) -> dict:
+    """What a new voice file records about its build (no paths: voice files travel): the recipe it was built with
+    (RECIPE, or an older one for a voice that carried on as it began; causalvc.build.up0_box_choice)."""
+    return {"recipe": RECIPE if recipe is None else int(recipe)}
 
 
 def _text(entry: dict, kind: str) -> dict:
@@ -124,7 +130,7 @@ def status(path) -> dict:
     arch = base_arch()
     if arch is not None and {key: cfg.get(key) for key in ARCH_KEYS} != arch:
         items.insert(0, _text(OLDER_BASE, "rebuild"))
-    if stage0_ripple(cfg) and not cfg.get("up0_box") and not data.get("merged"):  # (a merge can't be rebuilt)
+    if stage0_ripple(cfg) and recipe < LESS_GRAIN_RECIPE and not cfg.get("up0_box") and not data.get("merged"):  # (a merge can't be rebuilt)
         items.append(_text(LESS_GRAIN, "rebuild"))
     if cfg.get("tone") and not data.get("tone_ref"):
         items.append(_text(UPDATES[0], "update"))

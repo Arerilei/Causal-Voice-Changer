@@ -56,15 +56,94 @@ def bases() -> dict[str, Path]:
     return found
 
 
-def up0_box_default(base: dict) -> int:
-    """The moving average a build puts on the decoder's first upsampler (--up0-box), from the base's args: the base's
-    own when it has one, else one hop's worth on a v4.5 base (its transposed conv leaves a 100 Hz ripple that comes
-    out as grain), else none (v5's first upsampler has no ripple; v4 is left as it was)."""
+#: New v4.5 voices at least this high (median F0 of the training audio) smooth the decoder's first upsampler. There the
+#: ripple's sidebands, 100 Hz either side of each harmonic, fall between the harmonics as grain, and the test builds
+#: lost it with no cost; on a low voice (83 Hz) they fall next to the neighbouring harmonics, and builds with the
+#: smoothing lost a little clarity (phone errors +1.1 points in two seeds). Between the two is untested.
+UP0_BOX_MIN_HZ = 150.0
+
+
+def voice_pitch(audio: str, device: str, seconds: float = 120.0) -> float | None:
+    """The median pitch (Hz) of the voiced speech in up to `seconds` of the training audio (None: none found, or it
+    could not be measured; a build goes on either way)."""
+    try:
+        return _voice_pitch(audio, device, seconds)
+    except Exception as error:  # noqa: BLE001 - the build decides without it
+        print(f"could not measure the voice's pitch ({error})", flush=True)
+        return None
+
+
+def _voice_pitch(audio: str, device: str, seconds: float) -> float | None:
+    import random
+
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    from causalvc.index import audio_files
+    from causalvc.pitch import Rmvpe
+
+    files = audio_files(audio)
+    random.Random(0).shuffle(files)  # a capped measure then spans the whole set
+    rmvpe, voiced, left = Rmvpe(device), [], int(seconds * 16000)
+    with torch.no_grad():
+        for path in files:
+            if left <= 0:
+                break
+            try:
+                info = sf.info(str(path))
+            except Exception:  # noqa: BLE001 - one unreadable file (a "._" metadata file, say) is skipped, as training does
+                continue
+            step = int(30 * info.samplerate)
+            for start in range(0, info.frames, step):
+                if left <= 0:
+                    break
+                wav, sr = sf.read(str(path), dtype="float32", start=start, frames=step, always_2d=True)
+                x = torch.from_numpy(wav[:, 0]).to(device)  # the channel training reads
+                x = torchaudio.functional.resample(x, sr, 16000)[:left]
+                left -= len(x)
+                if len(x) >= 1600:
+                    f0 = rmvpe(x[None])[0]
+                    voiced.append(f0[f0 > 0].float().cpu())
+    found = torch.cat(voiced) if voiced else torch.zeros(0)
+    return float(found.median()) if found.numel() >= 100 else None  # about a second of voiced speech
+
+
+def up0_box_default(base: dict, pitch: float | None = None) -> int:
+    """The moving average a build puts on the decoder's first upsampler (--up0-box), from the base's args and the
+    voice's `pitch` (voice_pitch; None: unknown): the base's own when it has one, else one hop's worth on a v4.5 base
+    (its transposed conv leaves a 100 Hz ripple that comes out as grain) for a voice from UP0_BOX_MIN_HZ up, else
+    none (v5's first upsampler has no ripple; v4 is left as it was)."""
     from causalvc.upgrades import stage0_ripple
 
     if base.get("up0_box"):
         return int(base["up0_box"])
-    return int((base.get("rates") or [10, 6, 4, 2])[0]) if stage0_ripple(base) else 0
+    high = pitch is None or pitch >= UP0_BOX_MIN_HZ
+    return int((base.get("rates") or [10, 6, 4, 2])[0]) if stage0_ripple(base) and high else 0
+
+
+def up0_box_choice(chosen: int | None, base: dict, resume_cfg: dict | None, pitch_of) -> tuple[int, int]:
+    """The --up0-box a build trains with and the recipe its voices record. `chosen` (--up0-box) when given; a
+    half-trained voice (`resume_cfg`: its checkpoint's cfg) carries on as it began, and one that began before builds
+    smoothed the first upsampler but is high enough to gain from it records the recipe before that (the app still
+    offers the rebuild) and is told how to get it; else up0_box_default for the voice's pitch (`pitch_of()`, measured
+    only on a v4.5 base)."""
+    from causalvc.upgrades import LESS_GRAIN_RECIPE, RECIPE
+
+    if chosen is not None:
+        return chosen, RECIPE
+    if resume_cfg is not None:
+        up0_box = int(resume_cfg.get("up0_box") or 0)
+        if not up0_box and up0_box_default(base) and up0_box_default(base, pitch_of()):
+            print("this voice started before builds smoothed the decoder's first upsampler and carries on without it; "
+                  "start over (--restart) to rebuild it with less grain", flush=True)
+            return 0, LESS_GRAIN_RECIPE - 1
+        return up0_box, RECIPE
+    pitch = pitch_of() if up0_box_default(base) else None
+    up0_box = up0_box_default(base, pitch)
+    if pitch is not None:
+        print(f"the voice's pitch: {pitch:.0f} Hz ({'with' if up0_box else 'without'} first-upsampler smoothing)", flush=True)
+    return up0_box, RECIPE
 
 
 def resolve_base(value: str) -> Path:
@@ -254,7 +333,7 @@ def main() -> None:
         index = run_dir / "index.pt"
         parts = own_parts({"encoder": encoder, **({"pitch": pitch_own} if pitch_own else {})}, [base_dir, ROOT], decoder)
         made = export_cvc(decoder, a.name, run_dir / "voices" / f"{label}.cvc", label,
-                          index.read_bytes() if index.is_file() else None, parts=parts, build=build_record())
+                          index.read_bytes() if index.is_file() else None, parts=parts, build=build_record(recipe))
         decoder.unlink(missing_ok=True)  # the voice's own copy (this voice only) replaces the checkpoint's
         if a.app_models:
             install(made, voice_folder(Path(a.app_models), a.name) / made.name)  # the same file, in the voice changer's folder for this voice
@@ -287,14 +366,8 @@ def main() -> None:
     keep, taps = base.get("aa_ups_keep_hz") or 0, base.get("aa_ups_taps") or 0
     argv += ["--aa-ups-keep-hz", str(keep)] if keep else []
     argv += ["--aa-ups-taps", str(taps)] if taps else []
-    # A half-trained voice carries on with the first-upsampler smoothing it started with.
-    if a.up0_box is not None:
-        up0_box = a.up0_box
-    else:
-        up0_box = int(resume[1].get("up0_box") or 0) if resume is not None else up0_box_default(base)
-        if resume is not None and not up0_box and up0_box_default(base):
-            print("this voice started before builds smoothed the decoder's first upsampler and carries on without it; "
-                  "start over (--restart) to rebuild it with less grain", flush=True)
+    up0_box, recipe = up0_box_choice(a.up0_box, base, None if resume is None else resume[1],
+                                     lambda: voice_pitch(a.audio, a.device))
     argv += ["--up0-box", str(up0_box)] if up0_box else []
     argv += ["--seed", str(a.seed)] if a.seed is not None else []
     argv += ["--vocoder", "spec", "--spec-ch", str(base["spec_ch"]), "--spec-blocks", str(base["spec_blocks"]), "--spec-sr", str(base.get("spec_sr", 48000)),
