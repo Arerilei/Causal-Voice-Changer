@@ -101,9 +101,9 @@ class CudaGraphTest(unittest.TestCase):
         and moving it changes the output without recording again."""
         from engine.settings import CLEANUP_DEFAULT_KEYS, EngineSettings, coerce_setting, look_back_seconds
 
-        self.assertIn("content_look_back", CLEANUP_DEFAULT_KEYS)
+        self.assertNotIn("content_look_back", CLEANUP_DEFAULT_KEYS)  # not in the apps any more
         self.assertEqual(look_back_seconds(EngineSettings().content_look_back), 0.5)
-        self.assertEqual((coerce_setting("content_look_back", 0.0), coerce_setting("content_look_back", 9)), (0.1, 1.8))
+        self.assertEqual((coerce_setting("content_look_back", 0.0), coerce_setting("content_look_back", 9)), (0.3, 1.8))
         self.assertEqual((look_back_seconds(1.8), look_back_seconds(0.5)), (0.0, 0.5))
         device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
 

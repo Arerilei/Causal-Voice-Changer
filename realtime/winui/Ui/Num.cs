@@ -5,7 +5,7 @@ using CausalVC.Realtime.Engine;
 
 namespace CausalVC.Realtime.Ui;
 
-public enum Num { InputGain, OutputGain, MonitorGain, NoiseGate, Pitch, FormantShift, PitchOffset, PitchFloor, PitchFloorKeep, PitchCeiling, PitchCeilingKeep, PitchBaseline, PitchCurveStrength, IndexRate, ContentLookBack, BlockTime, FileVolume }
+public enum Num { InputGain, OutputGain, MonitorGain, NoiseGate, Pitch, FormantShift, PitchOffset, PitchFloor, PitchFloorKeep, PitchCeiling, PitchCeilingKeep, PitchBaseline, PitchCurveStrength, IndexRate, BlockTime, FileVolume }
 
 public static class NumInfo
 {
@@ -27,7 +27,6 @@ public static class NumInfo
         Num.PitchBaseline => "pitch_baseline_hz",
         Num.PitchCurveStrength => "pitch_curve_strength",
         Num.IndexRate => "index_rate",
-        Num.ContentLookBack => "content_look_back",
         Num.BlockTime => "block_time",
         _ => "file_input_volume",
     };
@@ -51,7 +50,6 @@ public static class NumInfo
         Num.PitchBaseline => (50, 500, 1),
         Num.PitchCurveStrength => (0, 1, 0.05),
         Num.IndexRate => (0, 1, 0.05),
-        Num.ContentLookBack => (0.1, 1.8, 0.1),  // seconds; the top is the encoder's whole trained window
         // Whole 10 ms frames; delay is the model's 50 ms plus one block. Stored in seconds, shown in ms.
         Num.BlockTime => (0.01, 0.5, 0.01),
         _ => (0, 1, 0.01),
@@ -76,7 +74,6 @@ public static class NumInfo
         Num.PitchBaseline => settings.PitchBaselineHz,
         Num.PitchCurveStrength => settings.PitchCurveStrength,
         Num.IndexRate => settings.IndexRate,
-        Num.ContentLookBack => settings.ContentLookBack,
         Num.BlockTime => settings.BlockTime,
         _ => settings.FileInputVolume,
     };
@@ -99,7 +96,6 @@ public static class NumInfo
             case Num.PitchBaseline: settings.PitchBaselineHz = value; break;
             case Num.PitchCurveStrength: settings.PitchCurveStrength = value; break;
             case Num.IndexRate: settings.IndexRate = value; break;
-            case Num.ContentLookBack: settings.ContentLookBack = value; break;
             case Num.BlockTime: settings.BlockTime = value; break;
             default: settings.FileInputVolume = value; break;
         }
@@ -114,7 +110,6 @@ public static class NumInfo
         Num.PitchBaseline => $"{value.ToString("0", Invariant)} Hz",
         Num.NoiseGate => value <= -60 ? S.Off : $"{value.ToString("0", Invariant)} dB",
         Num.BlockTime => $"{(value * 1000).ToString("0", Invariant)} ms",
-        Num.ContentLookBack => value >= 1.799 ? S.LookBackFull : $"{(value * 1000).ToString("0", Invariant)} ms",
         Num.IndexRate when value <= 0 => S.Off,
         Num.FileVolume or Num.PitchFloorKeep or Num.PitchCeilingKeep or Num.PitchCurveStrength or Num.IndexRate => $"{(value * 100).ToString("0", Invariant)}%",
         _ => $"{value.ToString("+0.0;-0.0;0.0", Invariant)} dB",
@@ -128,7 +123,7 @@ public static class NumInfo
     static bool IsPercent(this Num num) => num is Num.FileVolume or Num.PitchFloorKeep or Num.PitchCeilingKeep or Num.PitchCurveStrength or Num.IndexRate;
 
     /// Shown and typed in milliseconds, stored in seconds.
-    static bool IsMillis(this Num num) => num is Num.BlockTime or Num.ContentLookBack;
+    static bool IsMillis(this Num num) => num is Num.BlockTime;
 
     /// The value as plain text for the edit field (no unit or sign padding).
     public static string EditText(this Num num, double value)
@@ -146,7 +141,6 @@ public static class NumInfo
         text = text.Trim().ToLowerInvariant();
         if ((num is Num.NoiseGate or Num.PitchFloor or Num.PitchCeiling or Num.IndexRate) && (text == "off" || text == S.Off.ToLowerInvariant())) return min;
         // A block size is typed in ms; "0.02s" (seconds, as it used to be shown) still works.
-        if (num == Num.ContentLookBack && (text == "full" || text == S.LookBackFull.ToLowerInvariant())) return max;
         bool typedSeconds = num.IsMillis() && text.EndsWith('s') && !text.EndsWith("ms");
         if (text.EndsWith("ms")) text = text[..^2];
         text = text.TrimEnd('%', 's');
@@ -171,7 +165,6 @@ public static class NumInfo
         Num.PitchBaseline => S.PitchBaselineDetail,
         Num.PitchCurveStrength => S.PitchCurveStrengthDetail,
         Num.IndexRate => S.IndexRateDetail,
-        Num.ContentLookBack => S.LookBackDetail,
         Num.InputGain => S.InputGainDetail,
         Num.OutputGain => S.OutputGainDetail,
         Num.MonitorGain => S.MonitorGainDetail,

@@ -88,9 +88,6 @@ static class S
     public const string PitchCeilingDetail = "Output pitch above this is pulled down, so squeaky peaks stay in the voice's range. Below it, notes keep their intervals, so singing stays in tune. Off by default.";
     public const string PitchCeilingKeep = "Above the ceiling";
     public const string PitchCeilingKeepDetail = "How much of the rise above the ceiling is kept, in semitones. 0% stops at the ceiling; 100% is no ceiling.";
-    public const string LookBack = "Content look-back";
-    public const string LookBackDetail = "How far back the model listens (in each of its layers) to work out what sound you're making. Lower keeps long held or sung notes from drifting noisy; speech measured nearly the same down to about 500 ms, with a little more of your own voice coming through. Full is how the voice was trained.";
-    public const string LookBackFull = "Full";
     public const string IndexRate = "Index";
     public const string IndexRateDetail = "How much of what you say is redrawn from this voice's own recordings. Higher sounds more like the voice; too high can blur words. Off by default.";
     public const string IndexRateNone = "This voice has no index. Voices built from now on carry one; an older voice can be given one from its audio (python -m causalvc.index).";

@@ -174,7 +174,6 @@ fn num_description(num: Num) -> Option<String> {
         Num::PitchBaseline => fl!("pitch-baseline-detail"),
         Num::PitchCurveStrength => fl!("pitch-curve-strength-detail"),
         Num::IndexRate => fl!("index-rate-detail"),
-        Num::ContentLookBack => fl!("look-back-detail"),
         Num::InputGain => fl!("input-gain-detail"),
         Num::OutputGain => fl!("output-gain-detail"),
         Num::MonitorGain => fl!("monitor-gain-detail"),
@@ -212,15 +211,6 @@ fn decibels(value: f32) -> String {
 
 fn milliseconds(value: f32) -> String {
     format!("{:.0} ms", value * 1000.0)
-}
-
-/// The content look-back: "Full" at the top of the slider (the encoder's whole window), else in ms.
-fn look_back_text(value: f32) -> String {
-    if value >= Num::ContentLookBack.range().1 - 0.001 {
-        fl!("look-back-full")
-    } else {
-        milliseconds(value)
-    }
 }
 
 pub fn mmss(seconds: f64) -> String {
@@ -799,7 +789,6 @@ fn cleanup_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
                     Message::Toggle(Toggle::VowelSmoothing, value)
                 }),
         )
-        .add(slider_item(app, fl!("look-back"), Num::ContentLookBack, state, look_back_text))
         .into()
 }
 

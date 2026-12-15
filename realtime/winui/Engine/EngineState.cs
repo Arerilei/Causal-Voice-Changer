@@ -247,8 +247,6 @@ public sealed class Settings
     public bool OutputLpf = true;
     public double IndexRate;
     public bool VowelSmoothing;
-    /// How far back the content encoder looks, in seconds; 1.8 (the top) is all of its trained window. Global.
-    public double ContentLookBack = 0.5;
 
     public static List<double[]> DefaultCurvePoints() =>
     [
@@ -310,7 +308,6 @@ public sealed class Settings
         OutputLpf = json.BoolOr("output_lpf", true),
         IndexRate = json.DoubleOrNull("index_rate") ?? 0,
         VowelSmoothing = json.BoolOr("vowel_smoothing", true),
-        ContentLookBack = json.DoubleOrNull("content_look_back") ?? 0.5,
     };
 }
 
