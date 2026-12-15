@@ -302,7 +302,7 @@ static class S
     public const string DenoiseHushwireDownloading = "Downloading Hushwire's model\u2026";
     public const string DenoiseHushwireFailed = "Hushwire's model could not be downloaded. Check your connection and try again.";
     public const string DenoiseHushwireUnavailable = "Hushwire needs the wasmtime package, which is missing; run run-realtime.bat again to reinstall it.";
-    public const string DenoiseRnnoiseReady = "Lighter cleanup with less delay: adds 20 ms.";
+    public const string DenoiseRnnoiseReady = "Lighter cleanup with no added delay.";
     public const string DenoiseHushwireDownload = "Download model\u2026";
     public const string HushwireNoticeTitle = "Download Hushwire's model?";
     public const string HushwireNoticeBody = "Hushwire's noise reduction model is Amazon Voice Focus, which is Amazon's proprietary software and is not included with CausalVC. Downloading fetches it from Amazon's servers (static.sdkassets.chime.aws) to this computer. Its use is subject to Amazon's terms. Neither Hushwire nor CausalVC is affiliated with or endorsed by Amazon.";

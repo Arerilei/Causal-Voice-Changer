@@ -197,6 +197,29 @@ fn dropdown_item<'a>(
     item.control(widget::dropdown(labels, selected, on_select)).into()
 }
 
+/// `dropdown_item` for lists of long names (devices, GPUs): the menu gets the row's full width under its label. It opens
+/// from the button's left edge and stops at the window's, so beside the label a short choice cuts every long name off.
+fn wide_dropdown_item<'a>(
+    title: String,
+    description: String,
+    labels: &'a [String],
+    selected: Option<usize>,
+    on_select: fn(usize) -> Message,
+) -> Element<'a, Message> {
+    let space = cosmic::theme::spacing();
+    widget::column::with_capacity(2)
+        .push(
+            widget::column::with_capacity(2)
+                .push(widget::text::body(title))
+                .push(widget::text::caption(description))
+                .spacing(2),
+        )
+        .push(widget::dropdown(labels, selected, on_select).width(Length::Fill))
+        .spacing(space.space_xxs)
+        .width(Length::Fill)
+        .into()
+}
+
 fn position_of(labels: &[String], value: &str) -> Option<usize> {
     labels.iter().position(|label| label == value)
 }
@@ -665,9 +688,9 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             |value| format!("{:.0}%", value * 100.0),
         ));
     } else {
-        input = input.add(dropdown_item(
+        input = input.add(wide_dropdown_item(
             fl!("input-device"),
-            Some(fl!("input-device-detail")),
+            fl!("input-device-detail"),
             &app.input_labels,
             position_of(&app.input_labels, &settings_.input_device),
             Message::SelectInput,
@@ -681,16 +704,16 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     };
     let output = settings::section()
         .title(fl!("section-output"))
-        .add(dropdown_item(
+        .add(wide_dropdown_item(
             fl!("output-device"),
-            Some(fl!("output-device-detail")),
+            fl!("output-device-detail"),
             &app.output_labels,
             position_of(&app.output_labels, &settings_.output_device),
             Message::SelectOutput,
         ))
-        .add(dropdown_item(
+        .add(wide_dropdown_item(
             fl!("monitor-device"),
-            Some(fl!("monitor-device-detail")),
+            fl!("monitor-device-detail"),
             &app.monitor_labels,
             monitor_index,
             Message::SelectMonitor,
@@ -847,9 +870,9 @@ fn performance_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> 
             .into(),
         settings::section()
             .title(fl!("section-inference"))
-            .add(dropdown_item(
+            .add(wide_dropdown_item(
                 fl!("gpu"),
-                Some(fl!("gpu-detail")),
+                fl!("gpu-detail"),
                 &app.gpu_labels,
                 gpu_index,
                 Message::SelectGpu,
