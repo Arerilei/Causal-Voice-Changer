@@ -44,7 +44,7 @@ class VersionRules(unittest.TestCase):
         linux = update.release_info(RELEASE_JSON, "-linux-x86_64.tar.gz")
         self.assertEqual(linux["asset"]["url"], "https://example/l.tgz")
         self.assertEqual(linux["asset"]["sha256"], "a" * 64)
-        self.assertEqual(linux["notes"], "V0.4.0\n• better")
+        self.assertEqual(linux["notes"], "# V0.4.0\n• better")
         win = update.release_info(RELEASE_JSON, "-windows-x64.zip")
         self.assertEqual(win["asset"]["sha256"], "")
         self.assertIsNone(update.release_info(RELEASE_JSON, "-macos.zip")["asset"])
@@ -58,14 +58,23 @@ class ReleaseNotes(unittest.TestCase):
                  "  - nested, see [the docs](https://example/docs) and `pitch_floor_hz`\r\n"
                  "- Better handling for low voices\r\n"
                  "---\r\n\r\n\r\n"
-                 "No retraining is needed: 2*3*4 stays.")
+                 "No _retraining_ is needed: 2*3*4 and pitch_floor_keep stay.")
         self.assertEqual(update.notes_text(notes),
-                         "What's new\n"
+                         "# What's new\n"
                          "• Added the ability to go down to 10ms block size\n"
                          "• A pitch floor (defaults to off)\n"
                          "  • nested, see the docs and pitch_floor_hz\n"
                          "• Better handling for low voices\n\n"
-                         "No retraining is needed: 2*3*4 stays.")
+                         "No retraining is needed: 2*3*4 and pitch_floor_keep stay.")
+
+    def test_lists_nest_by_their_own_indents(self):
+        notes = ("* two\n  * spaces\n    * deeper\n* back\n"
+                 "1. four\n    - spaces\n    - again\n2) next\n\t- tab\n\t  more of it\n\n"
+                 "  • typed bullets\n  • indented alike\n### Small ###\n- after")
+        self.assertEqual(update.notes_text(notes).split("\n"),
+                         ["• two", "  • spaces", "    • deeper", "• back",
+                          "1. four", "  • spaces", "  • again", "2) next", "  • tab", "    more of it", "",
+                          "  • typed bullets", "  • indented alike", "# Small", "• after"])
 
     def test_history_lists_older_published_releases_newest_first(self):
         def rel(tag, body="", **kw):
@@ -76,10 +85,24 @@ class ReleaseNotes(unittest.TestCase):
                     {"tag_name": None}, rel("v0.4.4.1", published_at=None)]
         past = update.history_info(releases, "v0.5.0")
         self.assertEqual([r["version"] for r in past], ["v0.4.10", "v0.4.5", "v0.4.4.1"])
-        self.assertEqual(past[0], {"version": "v0.4.10", "date": "2026-12-03", "notes": "Fixes\n• one"})
+        self.assertEqual(past[0], {"version": "v0.4.10", "date": "2026-12-03", "notes": "# Fixes\n• one"})
         self.assertEqual(past[2]["date"], "")
         self.assertEqual(len(update.history_info(releases, "v0.5.0", count=1)), 1)
         self.assertEqual(update.history_info(releases, "nightly"), [])
+
+
+    def test_patch_notes_start_at_the_installed_release_and_are_whole(self):
+        long = "\n".join(f"- change {i}" for i in range(400))
+        releases = [{"tag_name": tag, "body": body, "published_at": "2026-12-03T16:15:43Z"}
+                    for tag, body in (("v0.4.5", long), ("v0.6.0", "- newer"), ("v0.5.0", "- mine"))]
+        releases.append({"tag_name": "v0.4.9", "body": "", "prerelease": True})
+        notes = update.patch_notes_info(releases, "v0.5.0")
+        self.assertEqual([r["version"] for r in notes], ["v0.5.0", "v0.4.5"])
+        self.assertEqual(notes[0], {"version": "v0.5.0", "date": "2026-12-03", "notes": "• mine"})
+        self.assertGreater(len(notes[1]["notes"]), update.NOTES_CHARS)
+        self.assertTrue(notes[1]["notes"].endswith("• change 399"))
+        self.assertTrue(update.history_info(releases, "v0.5.0")[0]["notes"].endswith("\n…"))  # the update window's are cut
+        self.assertEqual([r["version"] for r in update.patch_notes_info(releases, "unknown")], ["v0.6.0", "v0.5.0", "v0.4.5"])
 
 
 def fake_project(root: Path, version: str, files: dict) -> None:
@@ -264,6 +287,33 @@ class UpdaterStates(unittest.TestCase):
             self.assertTrue(events[-1]["git"])
             with self.assertRaises(update.UpdateError):
                 u.download()
+
+    def test_patch_notes_load_once_and_leave_the_update_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u, events, done = self.make(tmp)
+            self.run_check(u, done, manual=False)
+            loaded = threading.Event()
+
+            def emit(name, data):
+                events.append(data)
+                if data["patch_notes"]["state"] in ("ready", "error"):
+                    loaded.set()
+
+            u.emit = emit
+            with mock.patch.object(update, "patch_notes", side_effect=OSError("offline")):
+                u.load_patch_notes()
+                self.assertTrue(loaded.wait(5))
+            self.assertEqual(events[-1]["patch_notes"]["state"], "error")
+            self.assertIn("offline", events[-1]["patch_notes"]["error"])
+            loaded.clear()
+            with mock.patch.object(update, "patch_notes", return_value=self.PAST) as fetch:
+                u.load_patch_notes()  # after an error: tries again
+                self.assertTrue(loaded.wait(5))
+                u.load_patch_notes()  # loaded: nothing more to fetch
+                fetch.assert_called_once_with("v0.3.0")
+            self.assertEqual(events[-1]["patch_notes"], {"state": "ready", "releases": self.PAST, "error": ""})
+            self.assertEqual(events[-1]["state"], "available")  # the offered update is still there
+            self.assertEqual(events[-1]["error"], "")
 
     def test_a_failed_install_is_reported_once(self):
         with tempfile.TemporaryDirectory() as tmp:

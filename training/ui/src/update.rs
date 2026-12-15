@@ -33,6 +33,17 @@ pub struct UpdateInfo {
     pub error: String,
     /// The last check was asked for (Check for updates), not the one at launch.
     pub manual: bool,
+    pub patch_notes: PatchNotes,
+}
+
+/// The installed release's notes and the earlier ones', loaded when first asked for.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PatchNotes {
+    /// idle, loading, ready, error.
+    pub state: String,
+    pub releases: Vec<PastRelease>,
+    pub error: String,
 }
 
 #[derive(Clone, Debug)]
@@ -50,11 +61,14 @@ pub enum UpdateMsg {
     OpenPage,
     /// Show or hide the earlier releases' notes.
     ToggleHistory,
+    /// Open the patch notes (or, after an error, load them again).
+    PatchNotes,
+    ClosePatchNotes,
     /// Close the window (a download carries on).
     Dismiss,
 }
 
-/// An earlier release, under Previous release notes in the update window.
+/// A release in a list of notes: Previous release notes in the update window, and the patch notes.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PastRelease {
@@ -85,6 +99,8 @@ pub struct Updates {
     pub open: bool,
     /// Previous release notes are shown in the update window.
     pub history_open: bool,
+    /// The patch notes window is open (the update window goes first).
+    pub patch_notes_open: bool,
 }
 
 impl Updates {
@@ -149,6 +165,14 @@ impl Updates {
                 self.history_open = !self.history_open;
                 Effect::None
             }
+            UpdateMsg::PatchNotes => {
+                self.patch_notes_open = true;
+                Effect::Send("get_patch_notes", json!({}))
+            }
+            UpdateMsg::ClosePatchNotes => {
+                self.patch_notes_open = false;
+                Effect::None
+            }
             UpdateMsg::Dismiss => {
                 self.open = false;
                 Effect::None
@@ -158,7 +182,7 @@ impl Updates {
 
     pub fn dialog(&self) -> Option<Element<'_, UpdateMsg>> {
         if !self.open {
-            return None;
+            return self.patch_notes_dialog();
         }
         let info = self.info.as_ref()?;
         let dialog = match info.state.as_str() {
@@ -168,8 +192,7 @@ impl Updates {
                 let notes_height = if has_history && self.history_open { 120.0 } else { 240.0 };
                 let notes = (!info.notes.is_empty()).then(|| {
                     widget::container(widget::scrollable(
-                        widget::container(widget::text::body(info.notes.as_str()).width(Length::Fill))
-                            .padding(clear_of_scrollbar()),
+                        widget::container(notes_view(&info.notes)).padding(clear_of_scrollbar()),
                     ))
                     .max_height(notes_height)
                 });
@@ -232,32 +255,31 @@ impl Updates {
         .on_press(UpdateMsg::ToggleHistory);
         let mut column = widget::column::with_capacity(2).push(toggle).spacing(space.space_xs);
         if self.history_open {
-            let releases = history.iter().map(|release| {
-                let title = if release.date.is_empty() {
-                    release.version.clone()
-                } else {
-                    format!("{} · {}", release.version, release.date)
-                };
-                widget::column::with_capacity(2)
-                    .push(widget::text::heading(title))
-                    .push_maybe(
-                        (!release.notes.is_empty())
-                            .then(|| widget::text::body(release.notes.as_str()).width(Length::Fill)),
-                    )
-                    .spacing(space.space_xxs)
-                    .into()
-            });
-            column = column.push(
-                widget::container(widget::scrollable(
-                    widget::column::with_children(releases)
-                        .spacing(space.space_m)
-                        .width(Length::Fill)
-                        .padding(clear_of_scrollbar()),
-                ))
-                .max_height(240.0),
-            );
+            column = column.push(widget::container(release_list(history)).max_height(240.0));
         }
         column.into()
+    }
+
+    /// View patch notes: what the installed release and the earlier ones changed.
+    fn patch_notes_dialog(&self) -> Option<Element<'_, UpdateMsg>> {
+        if !self.patch_notes_open {
+            return None;
+        }
+        let notes = &self.info.as_ref()?.patch_notes;
+        let dialog = widget::dialog()
+            .title(fl!("patch-notes"))
+            .secondary_action(widget::button::standard(fl!("update-close")).on_press(UpdateMsg::ClosePatchNotes));
+        let dialog = match notes.state.as_str() {
+            // Filling the height, not asking for one: the list then leaves room for Close in a small window.
+            "ready" => dialog
+                .control(widget::container(release_list(&notes.releases)).height(Length::Fill))
+                .max_height(640.0),
+            "error" => dialog
+                .body(notes.error.as_str())
+                .primary_action(widget::button::suggested(fl!("update-try-again")).on_press(UpdateMsg::PatchNotes)),
+            _ => dialog.body(fl!("patch-notes-loading")),
+        };
+        Some(dialog.into())
     }
 
     /// The settings: this version, checking at launch, and checking now.
@@ -278,7 +300,17 @@ impl Updates {
         let current = if known { info.current.clone() } else { String::from("—") };
         settings::section()
             .title(fl!("section-updates"))
-            .add(settings::item(fl!("update-version"), widget::text::body(current)))
+            .add(settings::item(
+                fl!("update-version"),
+                widget::row::with_capacity(2)
+                    .push(widget::text::body(current))
+                    .push(
+                        widget::button::standard(fl!("patch-notes-view"))
+                            .on_press_maybe(known.then_some(UpdateMsg::PatchNotes)),
+                    )
+                    .spacing(cosmic::theme::spacing().space_s)
+                    .align_y(cosmic::iced::Alignment::Center),
+            ))
             .add(
                 settings::item::builder(fl!("update-check-at-launch"))
                     .description(fl!("update-check-at-launch-detail"))
@@ -301,6 +333,77 @@ impl Updates {
             )
             .into()
     }
+}
+
+/// One line of release notes (see notes_text in causalvc/update.py).
+#[derive(Debug, PartialEq)]
+struct NoteLine<'a> {
+    heading: bool,
+    /// How deep in nested lists, from 0.
+    level: usize,
+    /// A list item's bullet or number.
+    marker: Option<&'a str>,
+    text: &'a str,
+}
+
+fn note_line(line: &str) -> NoteLine<'_> {
+    if let Some(text) = line.strip_prefix("# ") {
+        return NoteLine { heading: true, level: 0, marker: None, text };
+    }
+    let text = line.trim_start_matches(' ');
+    let level = (line.len() - text.len()) / 2;
+    let is_number = |marker: &str| {
+        marker
+            .strip_suffix(['.', ')'])
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match text.split_once(' ') {
+        Some((marker, text)) if marker == "•" || is_number(marker) => {
+            NoteLine { heading: false, level, marker: Some(marker), text }
+        }
+        _ => NoteLine { heading: false, level, marker: None, text },
+    }
+}
+
+/// Release notes: bold headings, and list items whose wrapped lines stay clear of their bullet.
+fn notes_view(notes: &str) -> Element<'_, UpdateMsg> {
+    let space = cosmic::theme::spacing();
+    let mut column = widget::column::with_capacity(notes.lines().count()).spacing(space.space_xxxs).width(Length::Fill);
+    for line in notes.lines().map(note_line) {
+        let text = if line.heading { widget::text::heading(line.text) } else { widget::text::body(line.text) };
+        column = column.push(
+            widget::row::with_capacity(2)
+                .push_maybe(line.marker.map(widget::text::body))
+                .push(text.width(Length::Fill))
+                .spacing(space.space_xxs)
+                .padding([0, 0, 0, space.space_s * line.level as u16]),
+        );
+    }
+    column.into()
+}
+
+/// Releases with their notes, in the order given.
+fn release_list(releases: &[PastRelease]) -> Element<'_, UpdateMsg> {
+    let space = cosmic::theme::spacing();
+    let entries = releases.iter().map(|release| {
+        let title = if release.date.is_empty() {
+            release.version.clone()
+        } else {
+            format!("{} · {}", release.version, release.date)
+        };
+        widget::column::with_capacity(2)
+            .push(widget::text::title4(title))
+            .push_maybe((!release.notes.is_empty()).then(|| notes_view(&release.notes)))
+            .spacing(space.space_xxs)
+            .into()
+    });
+    widget::scrollable(
+        widget::column::with_children(entries)
+            .spacing(space.space_m)
+            .width(Length::Fill)
+            .padding(clear_of_scrollbar()),
+    )
+    .into()
 }
 
 /// Room on the right of a scrolled text, so the scrollbar does not cover its line ends.
@@ -371,6 +474,37 @@ mod tests {
     }
 
     #[test]
+    fn patch_notes_open_on_request_and_make_way_for_an_update() {
+        let mut updates = Updates::default();
+        updates.on_info(info("idle", false));
+        assert!(updates.dialog().is_none());
+        assert!(matches!(updates.on_msg(UpdateMsg::PatchNotes), Effect::Send("get_patch_notes", _)));
+        assert!(!updates.open && updates.dialog().is_some()); // loading
+        let past = PastRelease { version: "v1.0.0".into(), date: "2026-12-01".into(), notes: "• mine".into() };
+        let patch_notes = PatchNotes { state: "ready".into(), releases: vec![past], ..Default::default() };
+        assert!(matches!(updates.on_info(UpdateInfo { patch_notes: patch_notes.clone(), ..info("idle", false) }), Effect::None));
+        assert!(updates.patch_notes_open && updates.dialog().is_some());
+        updates.on_info(UpdateInfo { patch_notes, ..info("available", false) });
+        assert!(updates.open); // the update window goes first, and closing it comes back to the notes
+        updates.on_msg(UpdateMsg::Later);
+        assert!(updates.dialog().is_some());
+        updates.on_msg(UpdateMsg::ClosePatchNotes);
+        assert!(updates.dialog().is_none());
+    }
+
+    #[test]
+    fn note_lines_are_headings_list_items_or_text() {
+        let line = |heading, level, marker, text| NoteLine { heading, level, marker, text };
+        assert_eq!(note_line("# What's new"), line(true, 0, None, "What's new"));
+        assert_eq!(note_line("• one thing"), line(false, 0, Some("•"), "one thing"));
+        assert_eq!(note_line("    • deep"), line(false, 2, Some("•"), "deep"));
+        assert_eq!(note_line("  12. twelfth"), line(false, 1, Some("12."), "twelfth"));
+        assert_eq!(note_line("  more of it"), line(false, 1, None, "more of it"));
+        assert_eq!(note_line("v2. is not a number"), line(false, 0, None, "v2. is not a number"));
+        assert_eq!(note_line(""), line(false, 0, None, ""));
+    }
+
+    #[test]
     fn a_git_checkout_opens_the_release_page_instead() {
         let mut updates = Updates::default();
         updates.on_info(UpdateInfo { git: true, url: "https://x".into(), ..info("available", false) });
@@ -388,5 +522,9 @@ mod tests {
             serde_json::from_value(json!({"state": "available", "history": [{"version": "v1", "notes": "• a"}]})).unwrap();
         assert_eq!(parsed.history[0].version, "v1");
         assert_eq!(parsed.history[0].date, "");
+        assert_eq!(parsed.patch_notes, PatchNotes::default());
+        let parsed: UpdateInfo =
+            serde_json::from_value(json!({"patch_notes": {"state": "ready", "releases": [{"version": "v1"}]}})).unwrap();
+        assert_eq!(parsed.patch_notes.releases[0].version, "v1");
     }
 }

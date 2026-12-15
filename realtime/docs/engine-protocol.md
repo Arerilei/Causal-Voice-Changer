@@ -87,6 +87,7 @@ translate by `code`.
 | `skip_update` | `{"version": "v0.4.0"}` | Update; a check at launch no longer offers that version |
 | `later_update` | | Update; closes the offer until the next launch |
 | `set_update_check` | `{"on": bool}` | Update; whether to check at launch (default on). Shared with the training app (`update-settings.json`) |
+| `get_patch_notes` | | Update; loads `patch_notes` from GitHub in the background. Once loaded they are kept, so asking again is free; after an error it tries again |
 
 `update_settings` validates every key before applying any. Changing a
 *restart* setting while running stops the stream (with status
@@ -208,18 +209,24 @@ Status codes: `importing_model`, `model_imported` (`names`), `model_exported` (`
 ## Updates
 
 The engine (and the trainer, with the same commands and events) checks GitHub for a newer release
-at start when `check_at_launch` is on; see causalvc/update.py. Update:
+at start when `check_at_launch` is on; see causalvc/update.py. Notes are
+plain text, a line each: `# ` starts a heading, `• ` or a number (`1. `) a list item, and two spaces of
+indent are one level of nesting. Update:
 
 ```jsonc
 {"state": "available", // idle, checking, none (up to date), available, downloading, ready, installing,
                        // error (a check or download failed), failed (the last install did not finish)
- "current": "v0.3.0", "version": "v0.4.0", "name": "…", "notes": "release notes (plain text)",
+ "current": "v0.3.0", "version": "v0.4.0", "name": "…", "notes": "release notes",
  "history": [{"version": "v0.3.1", "date": "2026-11-20", "notes": "…"}], // with "available": up to 10
                                // earlier releases, newest first, for Previous release notes
  "url": "https://github.com/…/releases/tag/v0.4.0", "progress": 0.0, // 0-1 while downloading
  "error": "", "manual": false, // the last check was asked for
  "git": false,                 // a git checkout: offer the release page, never install
- "check_at_launch": true}
+ "check_at_launch": true,
+ "patch_notes": {"state": "ready",  // idle (not asked for), loading, ready, error; independent of "state" above
+   "releases": [{"version": "v0.3.0", "date": "2026-11-15", "notes": "…"}], // the installed release and
+                               // every earlier one, newest first, with their whole notes
+   "error": ""}}
 ```
 
 ## Error codes

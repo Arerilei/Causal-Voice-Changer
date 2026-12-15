@@ -82,6 +82,8 @@ class ServiceTest(unittest.TestCase):
         updater.skip.assert_called_once_with("v9")
         service.command("set_update_check", {"on": False})
         updater.set_check_at_launch.assert_called_once_with(False)
+        service.command("get_patch_notes", {})
+        updater.load_patch_notes.assert_called_once_with()
         service.command("set_update_check", {"on": "no"})
         self.assertEqual(self.errors()[-1]["code"], "bad_request")
         service.command("start", self.config())

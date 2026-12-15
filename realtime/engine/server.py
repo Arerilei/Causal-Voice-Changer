@@ -384,6 +384,8 @@ class EngineServer:
                 # The installer waits for this process and the window to exit; the window closes
                 # itself once this answer arrives, and the engine stops right after.
                 self.loop.call_later(0.5, self.stopping.set)
+            elif name == "get_patch_notes":
+                updater.load_patch_notes()
             elif name == "skip_update":
                 version = args.get("version")
                 if not isinstance(version, str):
@@ -401,7 +403,7 @@ class EngineServer:
         return updater.snapshot()
 
     UPDATE_COMMANDS = ("get_update", "check_update", "download_update", "install_update", "skip_update",
-                       "later_update", "set_update_check")
+                       "later_update", "set_update_check", "get_patch_notes")
 
     async def run_command(self, name, args):
         if name == "ping":
