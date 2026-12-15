@@ -133,10 +133,13 @@ def severe(wav16: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def evaluate(model, teacher, files: list[str], device: str, degraded=False, frozen=None) -> float:
-    """Mean cosine to the target features: the teacher's, or `frozen`'s, on the clean file. degraded: False, True
-    (degrade()) or "severe"."""
+def evaluate(model, teacher, files: list[str], device: str, degraded=False, frozen=None, window: int | None = None) -> float:
+    """Mean cosine to the target features: the teacher's, or `frozen`'s (at its full look-back), on the clean file.
+    degraded: False, True (degrade()) or "severe". window: the student's look-back in frames (default its whole one)."""
     model.eval()
+    full = model.window
+    if window is not None:
+        model.window = min(int(window), full)
     cos = []
     hop = getattr(model, "hop", 320)
     state, py_state = (torch.get_rng_state(), torch.cuda.get_rng_state_all()), random.getstate()
@@ -151,6 +154,7 @@ def evaluate(model, teacher, files: list[str], device: str, degraded=False, froz
         p = model.encode((severe(x) if degraded == "severe" else degrade(x)) if degraded else x)
         n = min(p.shape[1], y.shape[1])
         cos.append(F.cosine_similarity(p[:, :n], y[:, :n], dim=-1).mean().item())
+    model.window = full
     model.train()
     torch.set_rng_state(state[0])  # training goes on with fresh damage, not a replay from the seed
     torch.cuda.set_rng_state_all(state[1])
@@ -192,6 +196,8 @@ def main() -> None:
                     "history); the word must read as after the natural pause (ADR 0012)")
     ap.add_argument("--sample-window", action="store_true", help="train each batch with a sampled attention look-back "
                     "(0.5 s half the time, as the app runs; 1.8 s a quarter; in between the rest), the target at the same")
+    ap.add_argument("--full-target", action="store_true", help="with --sample-window: the frozen target always looks back "
+                    "its whole window, so a short look-back learns to hear what the full one does (ADR 0014)")
     ap.add_argument("--resume", action="store_true", help="continue from the last saved weights (optimizer state is rebuilt)")
     args = ap.parse_args()
 
@@ -210,7 +216,8 @@ def main() -> None:
     valid = sorted(str(p) for p in Path(args.valid).rglob("*.wav"))
     random.Random(0).shuffle(valid)
     valid = valid[:200]
-    assert not (args.pauses or args.sample_window or args.anchor) or args.self_teacher, "these need --self-teacher"
+    assert not (args.pauses or args.sample_window or args.anchor or args.full_target) or args.self_teacher, \
+        "these need --self-teacher"
     data = Crops(files, args.seconds, pitch_aug=args.pitch_aug)
     if args.pauses > 0:
         data = pz.PauseMix(data, args.pauses)
@@ -263,7 +270,7 @@ def main() -> None:
             win = pz.sample_window() if args.sample_window else None
             if frozen is not None:
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                    target = frozen(wav16, window=win).float()  # the frozen copy's own steps: no shift against the student's
+                    target = frozen(wav16, window=None if args.full_target else win).float()  # its own steps: no shift
             else:
                 target = teacher_features(teacher, wav16, hop=args.hop)
             gain = torch.empty(wav16.shape[0], 1, device=dev).uniform_(-12, 3)
@@ -292,7 +299,8 @@ def main() -> None:
                 total = (l_nat * w_nat).sum()
                 if len(rows):
                     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                        own = frozen(inp16[rows], window=win, start=None if first is None else first[rows]).float()
+                        own = frozen(inp16[rows], window=None if args.full_target else win,
+                                     start=None if first is None else first[rows]).float()
                     l_self, _ = pz.frame_loss(pred[rows], own)
                     total = total + (l_self * w_self[rows]).sum()
                 loss = total / (w_nat + w_self).sum().clamp_min(1e-6)
@@ -315,11 +323,16 @@ def main() -> None:
                 vd = evaluate(model, teacher, valid, dev, degraded=True, frozen=frozen)
                 vs = evaluate(model, teacher, valid, dev, degraded="severe", frozen=frozen) if args.severe > 0 else 0.0
                 entry = {"step": step, "valid_cos": v, "valid_cos_degraded": vd, "valid_cos_severe": vs}
+                if args.sample_window:
+                    entry["valid_cos_w50"] = evaluate(model, teacher, valid, dev, frozen=frozen, window=50)
+                    entry["valid_cos_w100"] = evaluate(model, teacher, valid, dev, frozen=frozen, window=100)
                 if pause_valid:
                     for w in (50, 180):
                         entry[f"pauses_{w}"] = pz.pause_eval(model, frozen, pause_valid, dev, window=w)
                 log.append(entry)
-                print(f"== step {step} valid cos {v:.4f} degraded {vd:.4f} severe {vs:.4f}", flush=True)
+                print(f"== step {step} valid cos {v:.4f} degraded {vd:.4f} severe {vs:.4f}"
+                      + (f" | look-back 0.5 s {entry['valid_cos_w50']:.4f} 1.0 s {entry['valid_cos_w100']:.4f}"
+                         if args.sample_window else ""), flush=True)
                 for w in (50, 180) if pause_valid else ():
                     print(f"   after a pause, look-back {w / 100:.1f} s: "
                           + " ".join(f"{k} {c:.4f}" for k, c in entry[f"pauses_{w}"].items()), flush=True)
