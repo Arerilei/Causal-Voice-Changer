@@ -513,6 +513,45 @@ class CudaGraphTest(unittest.TestCase):
             if isinstance(prefix, str) and prefix.startswith("e."):
                 self.assertEqual(float(v.abs().max().item()), 0.0)
 
+    def test_multistream_cuda_graph_matches_single_stream_and_eager(self):
+        import os
+        from unittest import mock
+        from causalvc.fast import FastStreamingVC
+        from causalvc.voice import load
+
+        device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+        spec = load(find_voice().model_path)
+        with mock.patch.dict(os.environ, {"CAUSALVC_GRAPH_MULTISTREAM": "1"}):
+            v_multi = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=True)
+            v_multi.set_voice(spec["speaker"], semitones=4.0)
+            v_multi.prepare(480)
+        with mock.patch.dict(os.environ, {"CAUSALVC_GRAPH_MULTISTREAM": "0"}):
+            v_single = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=True)
+            v_single.set_voice(spec["speaker"], semitones=4.0)
+            v_single.prepare(480)
+        v_eager = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=False)
+        v_eager.set_voice(spec["speaker"], semitones=4.0)
+        v_eager.prepare(480)
+        for _ in range(13):
+            v_eager.process(torch.zeros(32 * 480, device=device))
+        for _ in range(3):
+            v_eager.process(torch.zeros(480, device=device))
+        self.assertIsNotNone(v_multi.graph)
+        self.assertIsNotNone(v_single.graph)
+        if getattr(torch.version, "hip", None) is None:
+            self.assertTrue(v_multi.graph_multistream)
+        self.assertFalse(v_single.graph_multistream)
+        x = speech_like(0.5).to(device)
+        torch.manual_seed(0)
+        y_multi = torch.cat([v_multi.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+        torch.manual_seed(0)
+        y_single = torch.cat([v_single.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+        torch.manual_seed(0)
+        y_eager = torch.cat([v_eager.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+        rms = lambda t: float(t.pow(2).mean().sqrt())  # noqa: E731
+        self.assertLess(rms(y_multi - y_single), 1e-3 * rms(y_single))
+        self.assertLess(rms(y_multi - y_eager), 1e-3 * rms(y_eager))
+
 
 if __name__ == "__main__":
     unittest.main()

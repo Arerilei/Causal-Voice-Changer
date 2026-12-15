@@ -122,13 +122,136 @@ class StreamLatencyTest(unittest.TestCase):
         engine.output_queue.put(np.zeros(1920, dtype=np.float32))
         self.assertEqual(engine.queued_ms(), 40)
 
-    def test_linux_launch_scripts_request_10ms_pipewire_quantum(self):
+    def test_linux_launch_scripts_request_5ms_pipewire_quantum(self):
         repo = Path(__file__).resolve().parents[2]
         text = (repo / "run-realtime.sh").read_text(encoding="utf-8")
-        self.assertIn('PIPEWIRE_QUANTUM="${PIPEWIRE_QUANTUM:-480/48000}"', text)
+        self.assertIn('PIPEWIRE_QUANTUM="${PIPEWIRE_QUANTUM:-240/48000}"', text)
         # realtime/run-realtime.sh only starts the main launcher, so it gets the same quantum.
         inner = (repo / "realtime/run-realtime.sh").read_text(encoding="utf-8")
         self.assertIn('/../run-realtime.sh"', inner)
+
+    def _fake_sd(self, duplex_error=None, duplex_start_error=None):
+        class _Stream:
+            def __init__(self, kind, options):
+                self.kind, self.options, self.active, self.closes = kind, options, False, 0
+                self.latency = (0.005, 0.005) if kind == "duplex" else 0.005
+
+            def start(self):
+                if self.kind == "duplex" and duplex_start_error is not None:
+                    raise duplex_start_error
+                self.active = True
+
+            def abort(self):
+                self.active = False
+
+            def close(self):
+                self.closes += 1
+
+        class _SD:
+            PortAudioError = RuntimeError
+
+            def __init__(self):
+                self.default = SimpleNamespace(device=(10, 11))
+                self.opened = []
+
+            def Stream(self, **options):
+                if duplex_error is not None:
+                    raise duplex_error
+                s = _Stream("duplex", options)
+                self.opened.append(s)
+                return s
+
+            def InputStream(self, **options):
+                s = _Stream("input", options)
+                self.opened.append(s)
+                return s
+
+            def OutputStream(self, **options):
+                s = _Stream("output", options)
+                self.opened.append(s)
+                return s
+
+        return _SD()
+
+    def _jack_engine(self):
+        from tests.test_engine_pipeline import passthrough_engine
+        from tools.audio_routing import JACK_API
+
+        engine = passthrough_engine(block_time=0.01)  # 480 samples
+        engine.input_api = JACK_API
+        engine.output_api = JACK_API
+        engine.input_channels = 2
+        engine.output_channels = 2
+        engine.input_selectors = [0]
+        engine.output_selectors = [0, 1]
+        engine.monitor_device_index = None
+        engine.monitor_api = ""
+        engine.monitor_shares_asio = False
+        engine.file_audio_source = None
+        engine.status = lambda *a, **kw: None
+        engine.emit_state = lambda: None
+        engine.running = True
+        return engine
+
+    def test_jack_input_and_output_share_one_full_duplex_stream_and_wake_on_full_block(self):
+        import threading
+        from unittest import mock
+
+        fake_sd = self._fake_sd()
+        engine = self._jack_engine()
+        with mock.patch("engine.core.sd", fake_sd):
+            engine.start_native_input_route()
+            try:
+                self.assertEqual(len(fake_sd.opened), 1)
+                stream = fake_sd.opened[0]
+                self.assertEqual(stream.kind, "duplex")
+                self.assertIs(engine.input_stream, stream)
+                self.assertIs(engine.output_stream, stream)
+                self.assertEqual(stream.options["device"], (10, 11))
+                self.assertEqual(stream.options["channels"], (2, 2))
+                # Stop the real worker before driving the callback synchronously.
+                engine.native_worker_stop.set()
+                engine.native_worker_wakeup.set()
+                engine.native_worker.join(timeout=0.5)
+                engine.native_worker_wakeup = threading.Event()
+                # Half-block (240 < 480) writes without spurious worker wakeup; second half wakes it.
+                cb = stream.options["callback"]
+                half_in = np.full((240, 2), 0.1, dtype=np.float32)
+                half_out = np.zeros((240, 2), dtype=np.float32)
+                cb(half_in, half_out, 240, None, None)
+                self.assertFalse(engine.native_worker_wakeup.is_set())
+                self.assertEqual(engine.native_input_fifo.available_frames, 240)
+                cb(half_in, half_out, 240, None, None)
+                self.assertTrue(engine.native_worker_wakeup.is_set())
+                self.assertEqual(engine.native_input_fifo.available_frames, 480)
+            finally:
+                engine.stop()
+            self.assertEqual(stream.closes, 1)
+
+    def test_jack_duplex_falls_back_to_separate_streams_on_portaudio_error(self):
+        from unittest import mock
+
+        fake_sd = self._fake_sd(duplex_error=RuntimeError("duplex refused"))
+        engine = self._jack_engine()
+        with mock.patch("engine.core.sd", fake_sd):
+            engine.start_native_input_route()
+            try:
+                self.assertEqual([s.kind for s in fake_sd.opened], ["output", "input"])
+                self.assertIsNot(engine.input_stream, engine.output_stream)
+            finally:
+                engine.stop()
+
+        # Also fall back cleanly (closing the unopened duplex handle) if stream.start() fails.
+        fake_sd2 = self._fake_sd(duplex_start_error=RuntimeError("duplex start refused"))
+        engine2 = self._jack_engine()
+        with mock.patch("engine.core.sd", fake_sd2):
+            engine2.start_native_input_route()
+            try:
+                self.assertEqual([s.kind for s in fake_sd2.opened], ["duplex", "output", "input"])
+                self.assertEqual(fake_sd2.opened[0].closes, 1)
+                self.assertIsNot(engine2.input_stream, engine2.output_stream)
+            finally:
+                engine2.stop()
 
     def test_native_inflight_inference_block_keeps_queued_ms_steady(self):
         import threading

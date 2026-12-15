@@ -37,12 +37,13 @@ class AudioFrameFifo:
                 f"Expected (frames, {self.channels}) audio, got {array.shape}"
             )
         if not array.shape[0]:
-            return
+            return self.available_frames
         with self._lock:
             self._chunks.append(array.copy())
             self._frames += array.shape[0]
             if self.max_frames is not None and self._frames > self.max_frames:
                 self._discard_locked(self._frames - self.max_frames)
+            return self._frames
 
     def read(self, frames, exact=False):
         return self.read_with_dropped(frames, exact, keep_dropped=True)[0]

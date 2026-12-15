@@ -148,6 +148,43 @@ class ParallelDenoiseEngineTest(unittest.TestCase):
         self.assertTrue(engine.parallel_denoise_active)
         self.assertAlmostEqual(engine.delay_time, 0.03, places=6)
 
+    def test_refresh_denoiser_builds_outside_denoise_lock(self):
+        import threading
+
+        engine, _ = self._vc_engine(clean_shift=2, delay_seconds=0.03)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_build(method):
+            entered.set()
+            release.wait(2.0)
+            return FakeRNNoise(), 0.040
+
+        engine.build_denoiser = slow_build
+        engine.settings.input_denoise = True
+        engine.settings.input_denoise_method = "hushwire"
+        t = threading.Thread(target=engine.refresh_denoiser)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(1.0))
+            # While build_denoiser is running (e.g. Hushwire WASM compile), audio ingest must not block.
+            done = threading.Event()
+
+            def run_ingest():
+                engine.ingest_block(np.zeros(engine.block_frame, dtype=np.float32))
+                done.set()
+
+            audio = threading.Thread(target=run_ingest)
+            audio.start()
+            self.assertTrue(done.wait(0.5), "ingest_block blocked while build_denoiser was running")
+            audio.join(timeout=1.0)
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+        self.assertIsNotNone(engine.active_denoiser)
+        self.assertEqual(engine.active_denoise_method, "hushwire")
+        self.assertAlmostEqual(engine.delay_time, 0.03 + 0.040, places=6)
+
     def test_noise_gate_exposes_per_frame_gains(self):
         gate = NoiseGate(RATE)
         quiet = np.full(960, 1e-4, dtype=np.float32)  # -80 dBFS
