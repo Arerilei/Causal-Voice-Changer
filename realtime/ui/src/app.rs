@@ -237,6 +237,7 @@ pub enum Toggle {
     SoftenTreble,
     OutputLpf,
     VowelSmoothing,
+    CreakRepair,
     MonitorMuted,
 }
 
@@ -248,6 +249,7 @@ impl Toggle {
             Toggle::SoftenTreble => "soften_treble",
             Toggle::OutputLpf => "output_lpf",
             Toggle::VowelSmoothing => "vowel_smoothing",
+            Toggle::CreakRepair => "creak_repair",
             Toggle::MonitorMuted => "monitor_muted",
         }
     }

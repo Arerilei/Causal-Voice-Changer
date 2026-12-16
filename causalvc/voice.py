@@ -69,7 +69,11 @@ SHARED_LOCAL = {
         "runs/models/enc-100hz-v4-robust/encoder.pt",
         "runs/models/enc-100hz-v4/encoder.pt",
     ),
-    "pitch.pt": ("runs/models/pitch-degrade/pitch.pt", "runs/models/pitch-la1-v4/pitch.pt"),
+    "pitch.pt": (
+        "runs/models/pitch-creak-mix/pitch.pt",
+        "runs/models/pitch-degrade/pitch.pt",
+        "runs/models/pitch-la1-v4/pitch.pt",
+    ),
 }
 
 

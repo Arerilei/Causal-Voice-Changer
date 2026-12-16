@@ -183,6 +183,33 @@ def _is_subharmonic_frames(spec: torch.Tensor, f0: torch.Tensor) -> torch.Tensor
     in_band = (f0f >= 50.0) & (4.0 * f0f < 7800.0)
     return in_band & (d1 < GUARD_SUB1_DB) & (d3 < GUARD_SUB3_DB)
 
+# Creak repair. In vocal fry the tracker's guesses spread over many pitches, so no single one is strong: the frame reads as
+# barely voiced, or not at all, and the voice breaks up. Two rules, both only where the sound is dark (creak is, hiss and
+# breath are not): confidence also counts the SUM of the guesses, and a gap in the pitch is bridged for up to CREAK_FRAMES
+# with the pitch from just before it. FastStreamingVC.set_creak_repair switches them while the stream runs.
+# The level is left to the denoiser even where it cuts into creak: holding it up let fans and hum through after words.
+CREAK_SUM = (0.10, 0.35)  # salience summed over the bins, as a share of a clean voice's (CREAK_SUM_FULL): none .. full
+CREAK_SUM_FULL = 3.17
+CREAK_DARK_DB = (6.0, 12.0)  # 100-1000 Hz over 3-8 kHz (dB): the sum counts for nothing at the first, fully from the second
+CREAK_FRAMES = 10  # longest gap bridged (10 ms frames)
+CREAK_BRIDGE_DARK_DB = 10.0  # a bridged frame is at least this dark ...
+CREAK_BRIDGE_DROP_DB = 26.0  # ... and no further than this under the speech's recent loudest (which fades 3 dB a second)
+CREAK_SURE = 0.3  # voicing above this: the tracker's own pitch stands, and is the one remembered
+CREAK_VOICING = 0.85  # voicing of a bridged frame, fading over its last frames
+CREAK_FLOOR_DB = 6.0  # a bridged frame is at least this far above the room's steady noise ...
+CREAK_FLOOR_RISE_DB = 0.3  # ... whose level is the lowest heard, rising by this per frame without a sure pitch
+CREAK_SILENT_DB = -60.0  # below this (about -116 dBFS) the input is zeros, muted or not started: that isn't the room
+CREAK_SHUT_DB = 14.0  # a fall this far under a peak that fades by CREAK_SHUT_FADE_DB a frame: a p, t or k closing, not creak
+CREAK_SHUT_FADE_DB = 0.6
+CREAK_QUIET = 3  # frames of quiet or hiss in a row that end a word: one between two slow pulses doesn't
+
+
+def _creak_levels(spec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """_subharm_spectra [m, F] -> (darkness, level) in dB, each [m]."""
+    low, high = spec[:, 13:128].sum(1), spec[:, 384:1024].sum(1)
+    return 10.0 * torch.log10((low + 1e-9) / (high + 1e-9)), 10.0 * torch.log10(spec.sum(1) + 1e-9)
+
+
 # "s" filter (ADR 0009). The tighter 6 -> 24 kHz filter the app gives v4.5 voices (decoder.filters) stops a high voice's
 # lowest harmonics mirroring into 5.2-6 kHz, but it also takes the "s" there, and no single filter keeps one and stops
 # the other. Mirrored lines come from voiced harmonics, so where the excitation is unvoiced and the input is hissy, the
@@ -384,6 +411,8 @@ class FastStreamingVC:
         # app can switch it on any voice while the stream runs (0 = off, exactly as without it). Voices trained
         # with it (smooth_in "g") start with it on.
         self.hidden_gate = torch.full((), HIDDEN_GATE if "g" in self.dec.smooth_in else 0.0, device=device)
+        # Creak repair (set_creak_repair), read by a recorded graph: 0 = off, exactly as without it.
+        self.creak_repair = torch.zeros((), device=device)
         # How far back (encoder frames) the content encoder's attention looks, read by a recorded graph: the cache stays
         # at the trained window and older keys are masked, so the app can shorten it while the stream runs. Shorter
         # keeps long held notes from drifting (the encoder learned from speech, whose vowels are short).
@@ -472,6 +501,10 @@ class FastStreamingVC:
         """Switch gated hidden-frame smoothing (steadier held vowels) on or off; the stream carries on."""
         self.hidden_gate.fill_(HIDDEN_GATE if on else 0.0)
 
+    def set_creak_repair(self, on: bool) -> None:
+        """Switch creak repair (the voice carries on through vocal fry) on or off; the stream carries on."""
+        self.creak_repair.fill_(1.0 if on else 0.0)
+
     def set_look_back(self, seconds: float) -> None:
         """Limit the content encoder's attention to the last `seconds` (at most what it was trained with, which is
         also what 0 or anything longer gives); the stream carries on."""
@@ -512,6 +545,9 @@ class FastStreamingVC:
         self.s_align: dict = {}  # "s" filter: delay of the trained filter against the tighter one, per pair
         self.rp = None  # rough-moment repair: anchor (tone, voicing, loudness), age, state flag (0/1/2), prev loud_fast, prev loud
         self.og = None  # octave guard: the last frame's pitch and salience bin (0 unvoiced); guarded frames in a row
+        # Creak repair: the last sure pitch (Hz, 0 none), frames since it, the speech's recent loudest (dB), quiet frames in a
+        # row, the room's steady noise (dB), the fading peak (dB).
+        self.cr = None
         self.frames = 0  # 100 Hz frames of input received so far
 
     # ---- history helpers -------------------------------------------------
@@ -648,12 +684,48 @@ class FastStreamingVC:
         x = x.transpose(1, 2)
         g, self.st["p.gru"] = p.gru(x, self.st.get("p.gru"))
         sal = torch.sigmoid(p.head(torch.cat([x, g], dim=-1)))
-        if self.octave_guard:
-            spec = _subharm_spectra(wav16, m, self.pitch_delay)
-            f0, v = self._octave_guard(p, sal, spec)
-        else:
-            f0, v = p.decode_with_voicing(sal)
-        return f0[0], v[0]
+        spec = _subharm_spectra(wav16, m, self.pitch_delay)
+        f0, v = self._octave_guard(p, sal, spec) if self.octave_guard else p.decode_with_voicing(sal)
+        return self._repair_creak(sal[0], spec, f0[0], v[0])
+
+    def _repair_creak(
+        self, sal: torch.Tensor, spec: torch.Tensor, f0: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Creak repair on m new frames: sal [m, bins], spec [m, F], f0 and v [m] -> (f0, v). Fixed shapes and no host
+        reads (recordable). Its state runs on while it is off, so it can be switched on mid-word."""
+        if self.cr is None:
+            z = f0.new_zeros(1)
+            self.cr = (z, z + 999.0, z - 99.0, z.clone(), z + 99.0, z - 99.0)
+        pitch, age, top, still, floor, peak = self.cr
+        dark, level = _creak_levels(spec)
+        share = ((sal.sum(-1) / CREAK_SUM_FULL - CREAK_SUM[0]) / (CREAK_SUM[1] - CREAK_SUM[0])).clamp(0.0, 1.0)
+        share = share * ((dark - CREAK_DARK_DB[0]) / (CREAK_DARK_DB[1] - CREAK_DARK_DB[0])).clamp(0.0, 1.0)
+        more = (share * share * (3.0 - 2.0 * share)).to(v.dtype)
+        fs, vv = [], []
+        for t in range(f0.shape[0]):
+            f, c, lv = f0[t : t + 1], v[t : t + 1], level[t : t + 1]
+            peak = torch.maximum(peak - CREAK_SHUT_FADE_DB, lv)
+            shut = peak - lv > CREAK_SHUT_DB  # only the tracker's own confidence counts
+            c = torch.where((f > 0) & ~shut, torch.maximum(c, more[t : t + 1]), c)
+            top = torch.maximum(top - 0.03, lv)
+            sure = (f > 0) & (c > CREAK_SURE)
+            rise = torch.where(sure, 0.0, CREAK_FLOOR_RISE_DB)  # a held note says nothing about the room
+            floor = torch.where(lv > CREAK_SILENT_DB, torch.minimum(floor + rise, lv), floor)
+            room = torch.minimum(floor, top - 2.0 * CREAK_FLOOR_DB) + CREAK_FLOOR_DB  # never near the speech: a stream may start in a word
+            voice = (dark[t : t + 1] > CREAK_BRIDGE_DARK_DB) & (lv > top - CREAK_BRIDGE_DROP_DB) & (lv > room) & ~shut
+            still = torch.where(~voice & (f <= 0), still + 1.0, torch.zeros_like(still))
+            forget = still >= CREAK_QUIET  # the next sound starts afresh
+            age = torch.where(sure, torch.zeros_like(age), torch.where(forget, torch.full_like(age, 999.0), (age + 1.0).clamp_max(999.0)))
+            bridge = ~sure & voice & (pitch > 0) & (age <= CREAK_FRAMES)
+            fade = ((CREAK_FRAMES + 1.0 - age) / 4.0).clamp(0.0, 1.0)
+            fs.append(torch.where(bridge, pitch, f))
+            vv.append(torch.where(bridge, torch.maximum(c, (CREAK_VOICING * fade).to(c.dtype)), c))
+            leap = (pitch <= 0) | ((12.0 * torch.log2(f.clamp_min(1.0) / pitch.clamp_min(1.0))).abs() > 3.0)
+            kept = torch.where(forget | (age > CREAK_FRAMES), torch.zeros_like(pitch), pitch)
+            pitch = torch.where(sure, torch.where(leap, f, (pitch * f).clamp_min(0.0).sqrt()), kept)
+        on = self.creak_repair > 0
+        self.cr = (pitch, age, top, still, floor, peak)
+        return torch.where(on, torch.cat(fs), f0), torch.where(on, torch.cat(vv), v)
 
     def _octave_guard(self, p, sal: torch.Tensor, spec: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """p.decode_with_voicing with the octave guard: sal [1, m, bins] -> (F0 [1, m], voicing [1, m]). Fixed shapes
@@ -991,10 +1063,11 @@ class FastStreamingVC:
         aper = [self.prev_ap, self.pending_ap, self.breath_white] if self.dec.source.aper else []
         rp = [] if self.rp is None else list(self.rp)
         og = [] if self.og is None else list(self.og)
+        cr = [] if self.cr is None else list(self.cr)
         return [
             self.tail, self.clean_tail, self.gate_tail, self.gate_last,
             self.phase, self.prev_f0, self.smooth_state, self.curve_state, self.tone_state,
-            self.pending_raw_f0, self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *self.steps,
+            self.pending_raw_f0, self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *cr, *self.steps,
             *(self.st[k] for k in self.keys),
         ]
 
@@ -1014,6 +1087,8 @@ class FastStreamingVC:
             self.rp, i = tuple(slots[i : i + len(self.rp)]), i + len(self.rp)
         if self.og is not None:
             self.og, i = tuple(slots[i : i + 3]), i + 3
+        if self.cr is not None:
+            self.cr, i = tuple(slots[i : i + len(self.cr)]), i + len(self.cr)
         n = len(self.steps)
         self.steps = list(slots[i : i + n])
         for k, t in zip(self.keys, slots[i + n :]):
@@ -1203,6 +1278,16 @@ class FastStreamingVC:
         if self.og is not None:  # pitch-tracker state, like the tracker's history above
             for dst, src in zip(self.og, (other.og if same_pitch else None) or (None,) * 3):
                 dst.copy_(src) if src is not None else dst.zero_()
+        if self.cr is not None:  # the loudness and the quiet are the microphone's, whatever the tracker; its pitch is not
+            if other.cr is not None:
+                for i in (2, 3, 4, 5):
+                    self.cr[i].copy_(other.cr[i])
+            if same_pitch and other.cr is not None:
+                for i in (0, 1):
+                    self.cr[i].copy_(other.cr[i])
+            else:
+                self.cr[0].zero_()
+                self.cr[1].fill_(999.0)
         self.frames = other.frames if same_enc else 0
 
     @torch.inference_mode()

@@ -204,6 +204,8 @@ class EngineSettings:
     #: smoother vowels ("ee" most), consonants untouched, no added delay. On by default for every voice (v4, v6, and
     #: from male and female inputs alike it measured smoother, with onsets and syllable movement kept); a switch-off.
     vowel_smoothing: bool = True
+    #: Keep the voice going through vocal fry and creak, where the pitch tracker loses it (causalvc.fast, "Creak repair").
+    creak_repair: bool = True
     #: How far back (seconds, per encoder layer) the content encoder's attention looks, CONTENT_LOOK_BACK_RANGE; the top is
     #: "full". Not in the apps: the shared encoder is trained to hear at 0.5 s what it hears with its whole window, and
     #: longer only lets long held notes drift noisy (ADR 0004, 0014). Kept settable (engine.json, set_setting) for tests.
@@ -248,6 +250,7 @@ CLEANUP_DEFAULT_KEYS = (
     "hushwire_model",
     "soften_treble",
     "vowel_smoothing",
+    "creak_repair",
 )
 #: Settings that used to be saved per voice and are now global (engine.json): until engine.json has one, the voice
 #: in use at the first start after the change passes its saved value on.

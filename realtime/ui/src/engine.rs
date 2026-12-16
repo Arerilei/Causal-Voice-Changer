@@ -126,6 +126,9 @@ pub struct Settings {
     /// Gated smoothing of held, voiced sounds (smoother vowels, consonants untouched, no added delay).
     #[serde(default = "default_true")]
     pub vowel_smoothing: bool,
+    /// Keep the voice going through vocal fry and creak, where the pitch tracker loses it.
+    #[serde(default = "default_true")]
+    pub creak_repair: bool,
 }
 
 fn default_pitch_baseline() -> f32 {

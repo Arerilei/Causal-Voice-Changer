@@ -984,6 +984,8 @@ class RealtimeEngine:
             self.voice.change_index_rate(self.settings.index_rate)
         if "vowel_smoothing" in changed and hasattr(self.voice, "change_vowel_smoothing"):
             self.voice.change_vowel_smoothing(self.settings.vowel_smoothing)
+        if "creak_repair" in changed and hasattr(self.voice, "change_creak_repair"):
+            self.voice.change_creak_repair(self.settings.creak_repair)
         if "content_look_back" in changed and hasattr(self.voice, "change_look_back"):
             self.voice.change_look_back(look_back_seconds(self.settings.content_look_back))
         if "input_gain_db" in changed and getattr(self, "loudness", None) is not None:
@@ -1377,6 +1379,7 @@ class RealtimeEngine:
                 pitch_curve_pivot_hz=self.settings.pitch_baseline_hz,
                 pitch_curve_points=get("pitch_curve_points"),
                 vowel_smoothing=self.settings.vowel_smoothing,
+                creak_repair=self.settings.creak_repair,
             )
         except Exception as error:
             raise EngineError(

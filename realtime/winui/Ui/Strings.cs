@@ -79,6 +79,8 @@ static class S
     public const string OutputLpfDetail = "Replaces the high-end harmonics with shaped noise to reduce aliasing. On by default for voices built on v4 or older; voices built on v4.5 don't need it";
     public const string VowelSmoothing = "Vowel smoothing";
     public const string VowelSmoothingDetail = "Steadies held vowels (most noticeable on \"ee\" sounds) without softening consonants or adding delay";
+    public const string CreakRepair = "Creak repair";
+    public const string CreakRepairDetail = "Keeps the voice going through creak and vocal fry instead of letting it break up. Adds no delay";
     public const string PitchOffset = "Pitch offset (Hz)";
     public const string PitchFloor = "Pitch floor";
     public const string PitchFloorDetail = "Output pitch below this is cushioned upward, keeping relaxed phrase endings out of vocal fry while notes above it keep their intervals. Off by default.";

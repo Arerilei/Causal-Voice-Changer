@@ -56,6 +56,7 @@ class CausalVC:
         pitch_curve_points=None,
         vowel_smoothing=None,
         content_look_back=0.0,
+        creak_repair=True,
     ):
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
@@ -102,6 +103,7 @@ class CausalVC:
         # Gated hidden-frame smoothing is on unless told otherwise, for every voice (ADR 0002).
         self.default_smoothing = True
         self.change_vowel_smoothing(self.default_smoothing if vowel_smoothing is None else vowel_smoothing)
+        self.change_creak_repair(creak_repair)
 
     def change_key(self, key):
         """Pitch shift in semitones; the stream carries on."""
@@ -139,6 +141,12 @@ class CausalVC:
         self.vowel_smoothing = bool(on)
         if hasattr(self.vc, "set_hidden_gate"):
             self.vc.set_hidden_gate(self.vowel_smoothing)
+
+    def change_creak_repair(self, on):
+        """Carry the voice through vocal fry (FastStreamingVC.set_creak_repair) or not; the stream carries on."""
+        self.creak_repair = bool(on)
+        if hasattr(self.vc, "set_creak_repair"):
+            self.vc.set_creak_repair(self.creak_repair)
 
     def change_look_back(self, seconds):
         """How far back the content encoder looks, in seconds (0 or more than it was trained with: all of it); the
