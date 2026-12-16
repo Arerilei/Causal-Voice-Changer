@@ -302,3 +302,42 @@ def breathiness(wav: torch.Tensor, f0: torch.Tensor, share: float = 0.5, sr: int
         y = m * y + (1 - m) * x
         out[rows] = y * rms(x) / rms(y)
     return out.clamp(-1.0, 1.0)
+
+
+@torch.no_grad()
+def steady_periodicity(wav: torch.Tensor, f0: torch.Tensor, sr: int = 48000, hop: int = 480, lags: int = 21) -> torch.Tensor:
+    """How regular each voiced frame's waveform is: [B, N] audio and f0 [B, T] (Hz per hop, 0 unvoiced) ->
+    [B, T], the best normalised correlation of a 3-period window with itself one period later, over lags of
+    0.95-1.05 periods (so a pitch glide or a slightly wrong pitch is not mistaken for roughness); NaN where
+    unvoiced. Below 0.6 sounds rough (creak, fry, a voice cracking)."""
+    b, n = wav.shape
+    t = f0.shape[1]
+    dev = wav.device
+    out = torch.full((b, t), float("nan"), device=dev)
+    vo = f0 > 0
+    if not vo.any():
+        return out
+    P = sr / f0.float().clamp_min(40.0)  # [B, T]
+    c = torch.arange(t, device=dev, dtype=torch.float32)[None] * hop + hop // 2
+    h = (1.5 * P).floor()
+    start = (c - h).clamp_min(0)
+    span = int((3.0 * P[vo]).max().item()) + 2  # longest window compared
+    idx = torch.arange(span, device=dev, dtype=torch.float32)
+    x = F.pad(wav.float(), (0, span + int(1.1 * P[vo].max().item()) + 2))
+    flat = x.reshape(-1)
+    base = (torch.arange(b, device=dev) * x.shape[1])[:, None].float()
+    best = torch.full((b, t), -1.0, device=dev)
+    for j in range(lags):
+        L = (P * (0.95 + 0.10 * j / (lags - 1))).round()
+        nlen = (c + h + (1.05 * P).floor() + 2).clamp_max(n) - start - L  # samples compared, as the reference measure
+        valid = vo & (nlen >= P)
+        mask = (idx[None, None] < nlen[..., None]).float()
+        pos_u = (base[..., None] + start[..., None] + idx).long()
+        u = flat[pos_u] * mask
+        w = flat[pos_u + L[..., None].long()] * mask
+        cnt = mask.sum(-1).clamp_min(1)
+        u = (u - u.sum(-1, keepdim=True) / cnt[..., None]) * mask
+        w = (w - w.sum(-1, keepdim=True) / cnt[..., None]) * mask
+        r = (u * w).sum(-1) / ((u * u).sum(-1) * (w * w).sum(-1) + 1e-12).sqrt()
+        best = torch.where(valid, torch.maximum(best, r), best)
+    return torch.where(vo, best, out)

@@ -247,6 +247,7 @@ public sealed class Settings
     public bool OutputLpf = true;
     public double IndexRate;
     public bool VowelSmoothing;
+    public bool CreakRepair;
 
     public static List<double[]> DefaultCurvePoints() =>
     [
@@ -308,6 +309,7 @@ public sealed class Settings
         OutputLpf = json.BoolOr("output_lpf", true),
         IndexRate = json.DoubleOrNull("index_rate") ?? 0,
         VowelSmoothing = json.BoolOr("vowel_smoothing", true),
+        CreakRepair = json.BoolOr("creak_repair", true),
     };
 }
 

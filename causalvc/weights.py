@@ -40,11 +40,15 @@ BASE_FILES = {
 }
 #: The pitch tracker every voice runs on: newer than the pitch.pt inside the base zips (those stay as published, and
 #: BASE_FILES / PRETRAINED_BASES keep its checksum, so earlier versions still verify them). This one was also trained
-#: through poor mics, room echo and hum, so it calls hum and echo voice far less. It replaces a base's pitch.pt only while that is one of
+#: through poor mics, room echo and hum, so it calls hum and echo voice far less, and on real vocal fry, where it keeps
+#: the pitch instead of calling it unvoiced. It replaces a base's pitch.pt only while that is one of
 #: OLD_TRACKERS; any other tracker is left alone. An empty CAUSALVC_TRACKER_URL turns the update off.
-TRACKER_URL = os.environ.get("CAUSALVC_TRACKER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-pitch-v2.pt?download=true")
-TRACKER_SHA = "ac6ee223f724068f9e271e55f9b9e07a748a9bad38fc9b41d406e8abbfa5a13f"
-OLD_TRACKERS = ("a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",)
+TRACKER_URL = os.environ.get("CAUSALVC_TRACKER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-pitch-v3.pt?download=true")
+TRACKER_SHA = "59ab7313511929905ca3d662d9f779eb1aeed399e7cc14ef0aa9f25a6b6c4193"
+OLD_TRACKERS = (
+    "a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",
+    "ac6ee223f724068f9e271e55f9b9e07a748a9bad38fc9b41d406e8abbfa5a13f",
+)
 #: The content encoder every voice runs on, the same way: the shipped one fine-tuned to hear words through other
 #: people talking, mic noise and room echo, and the first word after a silent pause (a mic gate, noise suppression,
 #: a fresh start), and at the app's 0.5 s look-back what it hears with its whole window (high and held notes), while

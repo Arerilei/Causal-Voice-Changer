@@ -32,6 +32,7 @@ public sealed class AudioPage : PageBase
     readonly SliderSetting _fileVolume;
     readonly SliderSetting _inputGain;
     readonly ToggleSwitch _smoothing = new() { OnContent = "", OffContent = "", MinWidth = 0 };
+    readonly ToggleSwitch _creak = new() { OnContent = "", OffContent = "", MinWidth = 0 };
     readonly SliderSetting _noiseGate;
     readonly SettingRow _inputRow;
     readonly DevicePicker _inputPicker;
@@ -142,6 +143,10 @@ public sealed class AudioPage : PageBase
         {
             if (!_updatingCleanup) Host.SendSetting("vowel_smoothing", _smoothing.IsOn);
         };
+        _creak.Toggled += (_, _) =>
+        {
+            if (!_updatingCleanup) Host.SendSetting("creak_repair", _creak.IsOn);
+        };
         var method = Choice(index => Host.SendSetting("input_denoise_method", DenoiseMethods[index]), out _setMethod);
         method.MinWidth = 220;
         _download = Build.Button(S.DenoiseHushwireDownload, async (_, _) => await ConfirmHushwireDownload(), "", "AccentButtonStyle");
@@ -155,7 +160,8 @@ public sealed class AudioPage : PageBase
             .Add(_methodRow)
             .Add(_hushwireModelRow)
             .Add(new SettingRow(S.SoftenTreble, S.SoftenTrebleDetail, _treble))
-            .Add(new SettingRow(S.VowelSmoothing, S.VowelSmoothingDetail, _smoothing)));
+            .Add(new SettingRow(S.VowelSmoothing, S.VowelSmoothingDetail, _smoothing))
+            .Add(new SettingRow(S.CreakRepair, S.CreakRepairDetail, _creak)));
         Column.Children.Add(ResetRow(S.ResetCleanup, "cleanup"));
     }
 
@@ -271,6 +277,7 @@ public sealed class AudioPage : PageBase
         _denoise.IsOn = settings.InputDenoise;
         _treble.IsOn = settings.SoftenTreble;
         _smoothing.IsOn = settings.VowelSmoothing;
+        _creak.IsOn = settings.CreakRepair;
         _updatingCleanup = false;
     }
 

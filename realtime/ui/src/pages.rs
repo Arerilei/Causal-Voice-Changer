@@ -812,6 +812,13 @@ fn cleanup_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
                     Message::Toggle(Toggle::VowelSmoothing, value)
                 }),
         )
+        .add(
+            settings::item::builder(fl!("creak-repair"))
+                .description(fl!("creak-repair-detail"))
+                .toggler(settings_.creak_repair, |value| {
+                    Message::Toggle(Toggle::CreakRepair, value)
+                }),
+        )
         .into()
 }
 
