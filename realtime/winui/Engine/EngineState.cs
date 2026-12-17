@@ -95,6 +95,8 @@ public sealed class EngineState
     public AsioInfo? Asio;
     /// The voice being updated in the background (update_voice), if any.
     public string? VoiceUpdate;
+    /// Active live merge preview, if any.
+    public MergePreview? MergePreview;
 
     public static EngineState From(JsonObject json)
     {
@@ -125,8 +127,12 @@ public sealed class EngineState
             Hushwire = json.Str("hushwire"),
             Asio = json["asio"] is JsonObject asio ? AsioInfo.From(asio) : null,
             VoiceUpdate = json.StrOrNull("voice_update"),
+            MergePreview = json["merge_preview"] is JsonObject preview ? MergePreview.From(preview) : null,
         };
     }
+
+    public bool IsInMergePreview(string name) =>
+        MergePreview?.Voices.Any(v => v.Name == name) == true;
 
     /// The voice the selected model belongs to.
     public Voice? SelectedVoice => Voices.FirstOrDefault(voice => voice.Checkpoints.Contains(Settings.ModelName));
@@ -149,6 +155,19 @@ public sealed class EngineState
         }
         return result;
     }
+}
+
+public sealed record MergePreviewVoice(string Name, double Strength);
+
+public sealed record MergePreview(List<MergePreviewVoice> Voices, bool HasIndex, bool ActiveIndex)
+{
+    public static MergePreview From(JsonObject json) => new(
+        (json["voices"] as JsonArray ?? [])
+            .OfType<JsonObject>()
+            .Select(item => new MergePreviewVoice(item.Str("name"), item.DoubleOrNull("strength") ?? 0))
+            .ToList(),
+        json.Bool("has_index"),
+        json.Bool("active_index"));
 }
 
 /// One device the engine offers (a channel pair or channel of an ASIO device is one each):

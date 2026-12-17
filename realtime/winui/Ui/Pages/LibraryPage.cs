@@ -90,10 +90,13 @@ public sealed class LibraryPage : PageBase
         bool newest = _sort.SelectedIndex == 1;
         string query = _search.Text ?? "";
         string? convertingWith = state.Running && state.Function == "vc" ? state.Settings.ModelName : null;
+        string previewKey = state.MergePreview is null
+            ? ""
+            : string.Join(",", state.MergePreview.Voices.Select(v => v.Name));
         // Rebuilding the rows resets focus and hover, so only when something shown changed.
         string key = string.Join("\n", state.Models.Select(m =>
                 $"{m.Name}\t{m.Voice}\t{m.SizeBytes}\t{m.Modified}\t{m.Upgrade?.Level}\t{m.Upgrade?.Dismissed}\t{m.Upgrade?.CanUpdate}\t{m.Upgrade?.Seen}\t{m.Upgrade?.Recordings}"))
-            + $"\n{query}\n{newest}\n{state.Settings.ModelName}\n{convertingWith}\n{state.VoiceUpdate}\n"
+            + $"\n{query}\n{newest}\n{state.Settings.ModelName}\n{convertingWith}\n{previewKey}\n{state.VoiceUpdate}\n"
             + string.Join("\t", state.Voices.Select(v => $"{v.Name}:{v.Checkpoint}"))
             + "\n" + (_open is null ? "-" : string.Join("\t", _open.Order()))
             + "\n" + (_searchOpen is null ? "-" : string.Join("\t", _searchOpen.Order()));
@@ -239,8 +242,8 @@ public sealed class LibraryPage : PageBase
     SettingRow ModelRow(Model model, EngineState state, string? convertingWith)
     {
         string title = Library.CheckpointLabel(model);
-        bool selected = model.Name == state.Settings.ModelName;
-        bool inUse = convertingWith == model.Name;
+        bool selected = model.Name == state.Settings.ModelName && state.MergePreview is null;
+        bool inUse = convertingWith == model.Name || state.IsInMergePreview(model.Name);
 
         var use = Build.Button(selected ? S.LibrarySelected : S.LibraryUse,
             (_, _) => Host.SendSetting("model_name", model.Name));
@@ -270,7 +273,7 @@ public sealed class LibraryPage : PageBase
         var checkpoints = state.Models
             .Where(model => string.Equals(Library.VoiceOf(model), voice, StringComparison.OrdinalIgnoreCase))
             .ToList();
-        bool inUse = checkpoints.Any(model => model.Name == convertingWith);
+        bool inUse = checkpoints.Any(model => model.Name == convertingWith || state.IsInMergePreview(model.Name));
         string tip = inUse ? S.LibraryDeleteVoiceInUse : S.LibraryDeleteVoice;
         var delete = Build.IconButton("\uE74D", tip, async (_, _) => await DeleteVoice(voice, checkpoints.Count));
         ((FontIcon)delete.Content).Foreground = Build.CriticalBrush;
@@ -340,7 +343,8 @@ public sealed class LibraryPage : PageBase
             body.Children.Add(Build.Caption(S.UpgradeRebuildHow));
         }
         if (!upgrade.Tracked) body.Children.Add(Build.Caption(S.UpgradeUntracked));
-        bool inUse = state.Running && state.Function == "vc" && checkpoints.Any(model => model.Name == state.Settings.ModelName);
+        bool inUse = state.Running && state.Function == "vc"
+            && checkpoints.Any(model => model.Name == state.Settings.ModelName || state.IsInMergePreview(model.Name));
         if (upgrade.Has("update") && inUse) body.Children.Add(Build.Caption(S.UpgradeInUse));
         var dialog = new ContentDialog
         {

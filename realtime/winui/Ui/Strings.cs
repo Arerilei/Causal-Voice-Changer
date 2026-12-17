@@ -205,10 +205,21 @@ static class S
     public const string MergeButton = "Merge";
     public const string MergeRunning = "Merging…";
     public const string MergeNeedTwo = "Choose at least two voices.";
+    public const string MergeNeedTwoNonZero = "Give at least two voices a strength above zero to save a merge.";
+    public const string MergeNeedStrength = "Give at least one voice a strength above zero.";
     public const string MergeDuplicate = "Each voice can only be chosen once.";
     public const string MergeIncompatible = "Some of these voices can't be merged together.";
     public const string MergeNeedName = "Give the new voice a name.";
     public static string MergeDone(string name) => $"Merged into {name}; it is now the selected voice.";
+    public const string MergePreview = "Live preview";
+    public const string MergePreviewStart = "Start preview";
+    public const string MergePreviewStarting = "Starting preview…";
+    public const string MergePreviewStop = "Stop preview";
+    public const string MergePreviewDetail = "Hear the blend live as you drag the sliders, without saving a file. Uses your current microphone or audio file; set a slider to 0 to solo another voice.";
+    public const string MergePreviewActiveDetail = "Previewing live — move the sliders above to hear changes immediately. Saving keeps the pitch and gain settings from this preview.";
+    public const string MergePreviewBannerTitle = "Live merge preview is active";
+    public const string MergePreviewBannerDetail = "Adjustments here apply to the live preview without overwriting saved voice settings. Picking another voice ends the preview.";
+    public const string MergePreviewOpen = "Back to Merge";
 
     // Audio page
     public const string SectionInput = "Input";
@@ -377,6 +388,8 @@ static class S
             "merging_models" => "Merging voices…",
             // The toast from the merge response names the voice.
             "model_merged" => "",
+            "merge_preview_started" => "Live merge preview active",
+            "merge_preview_stopped" => "Returned to selected voice",
             "model_deleted" => StatusModelDeleted(Text("name")),
             "voice_deleted" => StatusVoiceDeleted(Text("voice")),
             "voice_updating" => $"Updating {Text("voice")}…",

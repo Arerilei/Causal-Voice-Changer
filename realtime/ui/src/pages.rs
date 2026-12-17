@@ -35,7 +35,7 @@ pub fn view(app: &App, page: Page) -> Element<'_, Message> {
             let (content, shown) = (viewport.content_bounds().height, viewport.bounds().height);
             Message::LibraryScrolled(content - shown - viewport.absolute_offset().y)
         }),
-        Page::Merge => merge_page(app),
+        Page::Merge => merge_page(app, state),
         Page::Audio => audio_page(app, state),
         Page::Performance => performance_page(app, state),
         Page::Recording => recording_page(app, state),
@@ -254,7 +254,30 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .map(|model| fl!("model-files", model = model.model_file.clone()))
         .unwrap_or_default();
 
-    let mut sections = Vec::with_capacity(5);
+    let mut sections = Vec::with_capacity(6);
+    if state.merge_preview.is_some() {
+        sections.push(
+            settings::section()
+                .title(fl!("merge-preview"))
+                .add(
+                    settings::item::builder(fl!("merge-preview-banner-title"))
+                        .description(fl!("merge-preview-banner-detail"))
+                        .control(
+                            widget::row::with_capacity(2)
+                                .spacing(cosmic::theme::spacing().space_xs)
+                                .push(
+                                    widget::button::standard(fl!("merge-preview-open"))
+                                        .on_press(Message::OpenMerge),
+                                )
+                                .push(
+                                    widget::button::destructive(fl!("merge-preview-stop"))
+                                        .on_press(Message::StopMergePreview),
+                                ),
+                        ),
+                )
+                .into(),
+        );
+    }
     sections.extend([
         settings::section()
             .title(fl!("section-models"))
@@ -533,10 +556,14 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
 
 /// The Index slider, for a voice whose file carries an index; otherwise a note saying why there is none.
 fn index_item<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
-    let has_index = state
-        .models
-        .iter()
-        .any(|model| model.name == state.settings.model_name && model.has_index);
+    let has_index = if let Some(preview) = &state.merge_preview {
+        preview.has_index
+    } else {
+        state
+            .models
+            .iter()
+            .any(|model| model.name == state.settings.model_name && model.has_index)
+    };
     if !has_index {
         return settings::item::builder(fl!("index-rate"))
             .description(fl!("index-rate-none"))
@@ -1222,13 +1249,17 @@ mod tests {
     }
 }
 
-/// Why the Merge page's voices and name cannot be merged yet, or None when they can.
-pub fn merge_problem(app: &App) -> Option<String> {
-    let chosen: Vec<&String> = app.merge_slots.iter().filter_map(|(name, _)| name.as_ref()).collect();
+/// Why the Merge page's voices cannot be previewed live yet, or None when they can.
+pub fn merge_preview_problem(app: &App) -> Option<String> {
+    let chosen: Vec<(&String, f32)> = app
+        .merge_slots
+        .iter()
+        .filter_map(|(name, strength)| Some((name.as_ref()?, *strength)))
+        .collect();
     if chosen.len() < 2 {
         return Some(fl!("merge-need-two"));
     }
-    if (1..chosen.len()).any(|i| chosen[..i].contains(&chosen[i])) {
+    if (1..chosen.len()).any(|i| chosen[..i].iter().any(|(name, _)| *name == chosen[i].0)) {
         return Some(fl!("merge-duplicate"));
     }
     let family = |name: &String| {
@@ -1237,8 +1268,27 @@ pub fn merge_problem(app: &App) -> Option<String> {
             .position(|label| label == name)
             .and_then(|index| app.merge_families.get(index))
     };
-    if chosen.iter().any(|name| family(name) != family(chosen[0])) {
+    if chosen.iter().any(|(name, _)| family(name) != family(chosen[0].0)) {
         return Some(fl!("merge-incompatible"));
+    }
+    if chosen.iter().map(|(_, s)| *s).sum::<f32>() <= 0.0 {
+        return Some(fl!("merge-need-strength"));
+    }
+    None
+}
+
+/// Why the Merge page's voices and name cannot be merged yet, or None when they can.
+pub fn merge_problem(app: &App) -> Option<String> {
+    if let Some(problem) = merge_preview_problem(app) {
+        return Some(problem);
+    }
+    let active_count = app
+        .merge_slots
+        .iter()
+        .filter(|(name, strength)| name.is_some() && *strength > 0.0)
+        .count();
+    if active_count < 2 {
+        return Some(fl!("merge-need-two-nonzero"));
     }
     let name = app.merge_name.trim();
     if name.is_empty() {
@@ -1250,7 +1300,7 @@ pub fn merge_problem(app: &App) -> Option<String> {
     None
 }
 
-fn merge_page(app: &App) -> Element<'_, Message> {
+fn merge_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let space = cosmic::theme::spacing();
     let total: f32 = app
         .merge_slots
@@ -1271,6 +1321,7 @@ fn merge_page(app: &App) -> Element<'_, Message> {
         let description = match (selected, fits) {
             (Some(_), false) => fl!("merge-slot-incompatible"),
             (Some(_), true) if total > 0.0 => fl!("merge-share", percent = format!("{:.0}", strength / total * 100.0)),
+            (Some(_), true) => fl!("merge-share", percent = "0"),
             _ => fl!("merge-slot-empty"),
         };
         let mut control = widget::row::with_capacity(4)
@@ -1281,7 +1332,7 @@ fn merge_page(app: &App) -> Element<'_, Message> {
                     .width(Length::Fixed(220.0)),
             )
             .push(
-                widget::slider(1.0_f32..=100.0, *strength, move |value| Message::MergeStrength(slot, value))
+                widget::slider(0.0_f32..=100.0, *strength, move |value| Message::MergeStrength(slot, value))
                     .step(1.0_f32)
                     .width(Length::Fixed(160.0)),
             )
@@ -1307,6 +1358,45 @@ fn merge_page(app: &App) -> Element<'_, Message> {
             .into(),
     ]));
 
+    let preview_active = state.merge_preview.is_some();
+    let preview_problem = merge_preview_problem(app);
+    let preview_btn: Element<'a, Message> = if preview_active {
+        widget::button::destructive(fl!("merge-preview-stop"))
+            .leading_icon(widget::icon::from_name("media-playback-stop-symbolic"))
+            .on_press_maybe((!app.merge_preview_starting).then_some(Message::ToggleMergePreview))
+            .into()
+    } else {
+        let label = if app.merge_preview_starting {
+            fl!("merge-preview-starting")
+        } else {
+            fl!("merge-preview-start")
+        };
+        widget::button::suggested(label)
+            .leading_icon(widget::icon::from_name("media-playback-start-symbolic"))
+            .on_press_maybe(
+                (preview_problem.is_none() && !app.merge_preview_starting).then_some(Message::ToggleMergePreview),
+            )
+            .into()
+    };
+    let preview_detail = if let Some(problem) = &preview_problem {
+        problem.clone()
+    } else if preview_active {
+        fl!("merge-preview-active-detail")
+    } else {
+        fl!("merge-preview-detail")
+    };
+    let mut preview = settings::section().title(fl!("merge-preview")).add(
+        settings::item::builder(fl!("merge-preview"))
+            .description(preview_detail)
+            .control(preview_btn),
+    );
+    if let Some(active) = &state.merge_preview {
+        preview = preview.add(slider_item(app, fl!("pitch"), Num::Pitch, state, signed(1)));
+        if active.has_index {
+            preview = preview.add(index_item(app, state));
+        }
+    }
+
     let problem = merge_problem(app);
     let can_merge = problem.is_none() && !app.merging;
     let result = settings::section()
@@ -1331,6 +1421,7 @@ fn merge_page(app: &App) -> Element<'_, Message> {
     let mut column = vec![
         widget::text::body(fl!("merge-intro")).into(),
         voices.into(),
+        preview.into(),
         result.into(),
     ];
     if app.merge_labels.len() < 2 {

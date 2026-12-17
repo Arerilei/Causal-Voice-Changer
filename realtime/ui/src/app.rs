@@ -278,6 +278,8 @@ enum Pending {
     Start,
     Import,
     Merge,
+    MergePreview,
+    StopMergePreview,
     RecordStop,
     SaveLog,
 }
@@ -288,13 +290,16 @@ pub enum Message {
     /// The update window and settings.
     Update(crate::update::UpdateMsg),
     /// The Merge page: a slot's voice (index into merge_labels) and strength, more or fewer slots,
-    /// the new voice's name, and merging.
+    /// the new voice's name, live preview, and merging.
     MergeVoice(usize, usize),
     MergeStrength(usize, f32),
     MergeAddSlot,
     MergeRemoveSlot(usize),
     MergeName(String),
     Merge,
+    ToggleMergePreview,
+    StopMergePreview,
+    OpenMerge,
     Num(Num, f32),
     NumReleased(Num),
     /// Open or close the Model page's pitch shaping panel.
@@ -469,13 +474,16 @@ pub struct App {
     pub renaming: Option<(String, String)>,
     /// The voice whose upgrade dialog is open.
     pub upgrade_voice: Option<String>,
-    /// The Merge page: each slot's voice and strength (1-100), the new name, the voices that can
-    /// be merged (with their families), and whether a merge is running.
+    /// The Merge page: each slot's voice and strength (0-100), the new name, the voices that can
+    /// be merged (with their families), and whether a merge or live preview is running.
     pub merge_slots: Vec<(Option<String>, f32)>,
     pub merge_name: String,
     pub merge_labels: Vec<String>,
     pub merge_families: Vec<String>,
     pub merging: bool,
+    pub merge_preview_starting: bool,
+    merge_preview_inflight: Option<u64>,
+    merge_preview_dirty: bool,
     /// A typed value to apply once the unfocus is known not to be Escape.
     blur_pending: Option<(Num, String)>,
     /// The Model page's pitch shaping panel is open.
@@ -604,6 +612,9 @@ impl cosmic::Application for App {
             merge_labels: Vec::new(),
             merge_families: Vec::new(),
             merging: false,
+            merge_preview_starting: false,
+            merge_preview_inflight: None,
+            merge_preview_dirty: false,
             updates: crate::update::Updates::default(),
         };
         let task = app.update_title();
@@ -1123,17 +1134,26 @@ impl cosmic::Application for App {
             Message::MergeVoice(slot, index) => {
                 if let (Some(entry), Some(name)) = (self.merge_slots.get_mut(slot), self.merge_labels.get(index)) {
                     entry.0 = Some(name.clone());
+                    if self.is_merge_previewing() {
+                        self.send_merge_preview(false);
+                    }
                 }
             }
             Message::MergeStrength(slot, value) => {
                 if let Some(entry) = self.merge_slots.get_mut(slot) {
-                    entry.1 = value.round().clamp(1.0, 100.0);
+                    entry.1 = value.round().clamp(0.0, 100.0);
+                    if self.is_merge_previewing() {
+                        self.send_merge_preview(false);
+                    }
                 }
             }
             Message::MergeAddSlot => self.merge_slots.push((None, 50.0)),
             Message::MergeRemoveSlot(slot) => {
                 if self.merge_slots.len() > 2 && slot < self.merge_slots.len() {
                     self.merge_slots.remove(slot);
+                    if self.is_merge_previewing() {
+                        self.send_merge_preview(false);
+                    }
                 }
             }
             Message::MergeName(text) => self.merge_name = text,
@@ -1149,6 +1169,23 @@ impl cosmic::Application for App {
                         self.pending.insert(id, Pending::Merge);
                         self.merging = true;
                     }
+                }
+            }
+            Message::ToggleMergePreview => {
+                if self.is_merge_previewing() {
+                    self.stop_merge_preview();
+                } else if !self.merge_preview_starting && crate::pages::merge_preview_problem(self).is_none() {
+                    self.send_merge_preview(true);
+                }
+            }
+            Message::StopMergePreview => self.stop_merge_preview(),
+            Message::OpenMerge => {
+                let merge = self
+                    .nav
+                    .iter()
+                    .find(|&id| self.nav.data::<Page>(id) == Some(&Page::Merge));
+                if let Some(id) = merge {
+                    return self.on_nav_select(id);
                 }
             }
             Message::ConfirmDeleteModel => {
@@ -1498,6 +1535,9 @@ impl App {
                 self.connection = Connection::Starting;
                 self.pending.clear();
                 self.starting = false;
+                self.merge_preview_starting = false;
+                self.merge_preview_inflight = None;
+                self.merge_preview_dirty = false;
             }
             Event::Disconnected(reason) => {
                 self.engine = None;
@@ -1606,6 +1646,17 @@ impl App {
         if matches!(pending, Some(Pending::Merge)) {
             self.merging = false;
         }
+        if matches!(pending, Some(Pending::StopMergePreview)) {
+            self.merge_preview_starting = false;
+        }
+        if self.merge_preview_inflight == Some(id) {
+            self.merge_preview_inflight = None;
+            self.merge_preview_starting = false;
+            let dirty = std::mem::take(&mut self.merge_preview_dirty);
+            if result.is_ok() && dirty && self.is_merge_previewing() {
+                self.send_merge_preview(false);
+            }
+        }
         match (pending, result) {
             (_, Err(error)) => {
                 let text = error_text(&error);
@@ -1632,7 +1683,45 @@ impl App {
                 let path = value["path"].as_str().unwrap_or_default().to_string();
                 self.toast(fl!("log-saved", path = path))
             }
-            (Some(Pending::RecordStop), Ok(_)) | (_, Ok(_)) => Task::none(),
+            (Some(Pending::RecordStop), Ok(_))
+            | (Some(Pending::MergePreview), Ok(_))
+            | (Some(Pending::StopMergePreview), Ok(_))
+            | (_, Ok(_)) => Task::none(),
+        }
+    }
+
+    fn is_merge_previewing(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| s.merge_preview.is_some())
+    }
+
+    fn send_merge_preview(&mut self, mark_starting: bool) {
+        if self.merge_preview_inflight.is_some() {
+            self.merge_preview_dirty = true;
+            return;
+        }
+        if crate::pages::merge_preview_problem(self).is_some() {
+            return;
+        }
+        let voices: Vec<Value> = self
+            .merge_slots
+            .iter()
+            .filter_map(|(name, strength)| Some(json!({"name": name.clone()?, "strength": strength})))
+            .collect();
+        if let Some(id) = self.send("merge_preview", json!({"voices": voices})) {
+            self.pending.insert(id, Pending::MergePreview);
+            self.merge_preview_inflight = Some(id);
+            self.merge_preview_dirty = false;
+            if mark_starting {
+                self.merge_preview_starting = true;
+            }
+        }
+    }
+
+    fn stop_merge_preview(&mut self) {
+        self.merge_preview_dirty = false;
+        if let Some(id) = self.send("stop_merge_preview", json!({})) {
+            self.pending.insert(id, Pending::StopMergePreview);
+            self.merge_preview_starting = true;
         }
     }
 
@@ -1669,7 +1758,13 @@ fn upgrade_dialog<'a>(app: &'a App, voice: &str) -> Option<Element<'a, Message>>
     };
     let in_use = state.running
         && state.function == "vc"
-        && checkpoints.iter().any(|model| model.name == state.settings.model_name);
+        && checkpoints.iter().any(|model| {
+            model.name == state.settings.model_name
+                || state
+                    .merge_preview
+                    .as_ref()
+                    .is_some_and(|p| p.voices.iter().any(|v| v.name == model.name))
+        });
     let busy = state.voice_update.is_some();
     let mut body = widget::column::with_capacity(6).spacing(space.space_xs);
     if upgrade.has("update") {
@@ -1794,6 +1889,8 @@ pub fn status_text(code: &str, data: &Value) -> String {
         "merging_models" => fl!("status-merging-models"),
         // The toast from the merge response names the voice.
         "model_merged" => String::new(),
+        "merge_preview_started" => fl!("status-merge-preview-started"),
+        "merge_preview_stopped" => fl!("status-merge-preview-stopped"),
         "model_deleted" => fl!("status-model-deleted", name = text("name")),
         "voice_deleted" => fl!("status-voice-deleted", voice = text("voice")),
         "voice_updating" => fl!("status-voice-updating", voice = text("voice")),

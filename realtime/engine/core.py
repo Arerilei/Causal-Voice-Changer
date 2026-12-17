@@ -297,6 +297,11 @@ class RealtimeEngine:
         self.file_state = (False, False)
         self.pending_model_settings_name = None
         self.model_settings_save_due = 0.0
+        #: Live merge preview state (preview_merge / stop_merge_preview).
+        self.merge_preview_session = None
+        self.merge_preview_voices = None
+        self.merge_preview_active_index = False
+        self._pre_preview_settings = None
         #: Every voice's saved settings (configs/voice_settings.json), by name.
         self.voice_settings = load_voice_settings()
         #: Saved named custom pitch curve presets (configs/pitch_curves.json).
@@ -360,6 +365,16 @@ class RealtimeEngine:
             "ffmpeg": os.path.isfile(self.ffmpeg_path),
             # The voice being updated in the background (update_voice), or null.
             "voice_update": getattr(self, "voice_update", None),
+            # Active live merge preview (preview_merge), or null.
+            "merge_preview": (
+                {
+                    "voices": [dict(item) for item in self.merge_preview_voices],
+                    "has_index": bool(self.merge_preview_session.has_index),
+                    "active_index": bool(getattr(self, "merge_preview_active_index", False)),
+                }
+                if self.merge_preview_active and getattr(self, "merge_preview_voices", None)
+                else None
+            ),
             "rnnoise": rnnoise.available(),
             "hushwire": self.hushwire_status(),
             "asio": self.asio_state(),
@@ -459,7 +474,7 @@ class RealtimeEngine:
         if getattr(self, "voice_update", None):
             raise EngineError("voice_update_busy", "A voice is being updated already.")
         names = {entry.name for entry in group.checkpoints}
-        if self.running and self.function == "vc" and self.settings.model_name in names:
+        if self.running and self.function == "vc" and (names & self._in_use_model_names()):
             raise EngineError("voice_update_in_use", "Stop converting before updating this voice.")
         paths = [entry.path for entry in group.checkpoints if entry.is_file]
         if not paths:
@@ -546,7 +561,13 @@ class RealtimeEngine:
         if None in families or len(families) != 1:
             raise EngineError("merge_incompatible", "These voices cannot be merged: they were built differently.")
         self.flush_model_settings_save(force=True)
-        settings = json.dumps(model_settings_to_save(self.model_settings_for(names[0])), indent=2).encode()
+        # While live-previewing a merge, carry over the live settings the user actually auditioned.
+        chosen_settings = (
+            model_settings_to_save(self.settings)
+            if self.merge_preview_active
+            else model_settings_to_save(self.model_settings_for(names[0]))
+        )
+        settings = json.dumps(chosen_settings, indent=2).encode()
         target = voice_files.voice_folder(MODELS_ROOT, voice_folder_name(new_name)) / f"{new_name}{voice_files.CVC_SUFFIX}"
         if target.exists():
             raise EngineError("model_name_taken", f"{target.name} already exists.")
@@ -564,6 +585,264 @@ class RealtimeEngine:
         self.status("model_merged", name=new_name)
         self.emit_state()
         return new_name
+
+    @property
+    def merge_preview_active(self):
+        return getattr(self, "merge_preview_session", None) is not None
+
+    def _in_use_model_names(self):
+        """Model names actively converting (including every source voice of an active merge preview)."""
+        names = {self.settings.model_name}
+        for item in getattr(self, "merge_preview_voices", None) or ():
+            names.add(item["name"])
+        return names
+
+    def _clear_merge_preview(self, restore_settings=True):
+        had_session = getattr(self, "merge_preview_session", None) is not None
+        self.merge_preview_session = None
+        self.merge_preview_voices = None
+        self.merge_preview_active_index = False
+        saved = getattr(self, "_pre_preview_settings", None)
+        self._pre_preview_settings = None
+        if restore_settings and saved is not None:
+            self.settings.__dict__.update(saved)
+        if had_session and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _validate_preview_voices(self, voices):
+        if not isinstance(voices, list) or not all(
+            isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and isinstance(item.get("strength"), (int, float))
+            and not isinstance(item.get("strength"), bool)
+            and math.isfinite(item.get("strength"))
+            and item.get("strength") >= 0
+            for item in voices
+        ):
+            raise EngineError("bad_request", "voices must be a list of {name, strength >= 0}")
+        names = [item["name"] for item in voices]
+        strengths = [float(item["strength"]) for item in voices]
+        if len(voices) < 2 or len(set(names)) < len(names):
+            raise EngineError("merge_failed", "Choose at least two different voices to preview.")
+        if sum(strengths) <= 0:
+            raise EngineError("merge_failed", "Give at least one voice a strength above zero.")
+        models = []
+        updating = getattr(self, "voice_update", None)
+        for name in names:
+            model = self.models_by_name.get(name)
+            if model is None:
+                raise EngineError("no_model", f"Unknown model: {name}")
+            if not model.model_path.is_file():
+                raise EngineError(
+                    "model_file_missing",
+                    f"Voice file not found: {model.model_path}",
+                    path=str(model.model_path),
+                )
+            if updating and model.voice.casefold() == updating.casefold():
+                raise EngineError(
+                    "voice_updating",
+                    "This voice is being updated; it can be used in a moment.",
+                    model=model.name,
+                )
+            models.append(model)
+        families = {self.merge_family(model) for model in models}
+        if None in families or len(families) != 1:
+            raise EngineError("merge_incompatible", "These voices cannot be merged: they were built differently.")
+        spec = [{"name": n, "strength": s} for n, s in zip(names, strengths)]
+        return models, names, strengths, spec
+
+    def build_preview_voice(self, session, strengths, first_model, voice_settings=None):
+        get = voice_settings.__getitem__ if voice_settings is not None else lambda key: getattr(self.settings, key)
+        try:
+            voice = causalvc_backend.CausalVC(
+                get("pitch"),
+                str(first_model.model_path),
+                self.config.device,
+                *(get(key) for key in PITCH_MAP_KEYS),
+                cuda_graphs=self.settings.cuda_graphs,
+                index_rate=get("index_rate"),
+                content_look_back=look_back_seconds(self.settings.content_look_back),
+                pitch_curve_mode=get("pitch_curve_mode"),
+                pitch_curve_strength=get("pitch_curve_strength"),
+                pitch_curve_pivot_hz=self.settings.pitch_baseline_hz,
+                pitch_curve_points=get("pitch_curve_points"),
+                vowel_smoothing=self.settings.vowel_smoothing,
+                creak_repair=self.settings.creak_repair,
+                merge_session=session,
+                merge_strengths=strengths,
+            )
+        except voice_merge.MergeError as error:
+            raise EngineError("merge_incompatible", str(error)) from error
+        except Exception as error:
+            raise EngineError("merge_failed", f"Could not preview merge: {error}") from error
+        if voice_settings is not None and not self._has_saved_output_lpf(first_model):
+            voice_settings["output_lpf"] = not getattr(voice, "is_antialiased", False)
+        return voice
+
+    def preview_merge(self, voices):
+        """Audition a live voice merge in memory without writing a .cvc file.
+
+        When the same set of voices is already being previewed, updates the live decoder weights,
+        tone_ref, and index in place (~4 ms on GPU, no CUDA graph recapture). Otherwise loads the
+        source voices and hot-swaps (or starts conversion) into the live blend.
+        """
+        models, names, strengths, spec = self._validate_preview_voices(voices)
+        session = getattr(self, "merge_preview_session", None)
+        prev_names = [item["name"] for item in (getattr(self, "merge_preview_voices", None) or ())]
+        if self.running and self.function == "vc" and session is not None and prev_names == names:
+            try:
+                staged = session.stage(strengths)
+                with self.voice_lock:
+                    active_index = self.voice.apply_merge_staged(session, staged)
+            except voice_merge.MergeError as error:
+                raise EngineError("merge_failed", str(error)) from error
+            except Exception as error:
+                raise EngineError("merge_failed", f"Could not update merge preview: {error}") from error
+            self.merge_preview_voices = spec
+            self.merge_preview_active_index = bool(active_index)
+            self.emit_state()
+            return {"voices": spec, "active_index": self.merge_preview_active_index}
+
+        self.apply_selected_gpu()
+        already_previewing = self.merge_preview_active
+        if already_previewing:
+            pre_preview = getattr(self, "_pre_preview_settings", None)
+            preview_settings = None  # keep live preview pitch/gain while changing a slot's voice
+        else:
+            self.flush_model_settings_save(force=True)
+            pre_preview = self.settings.model_dict()
+            preview_settings = self.model_settings_for(names[0])
+
+        try:
+            new_session = voice_merge.MergeSession([m.path for m in models], device=str(self.config.device))
+        except voice_merge.MergeError as error:
+            raise EngineError("merge_incompatible", str(error)) from error
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            raise EngineError("merge_failed", f"Could not load voices for preview: {error}") from error
+
+        # Hot-swap seamlessly when already converting live audio.
+        if self.running and self.function == "vc" and hasattr(self, "voice"):
+            self.status("preparing")
+            voice = self.build_preview_voice(new_session, strengths, models[0], voice_settings=preview_settings)
+            block_frame = self.block_frame
+            if block_frame % _voice_block_multiple(voice) == 0:
+                try:
+                    voice.warm(block_frame, record=False)
+                    voice.record(block_frame)
+                    settle_garbage()
+                    with self.voice_lock:
+                        old, self.voice = self.voice, voice
+                        if hasattr(voice, "copy_frontend_state"):
+                            voice.copy_frontend_state(old)
+                        old_gain_ratio = 1.0
+                        if preview_settings is not None:
+                            old_out_db = self.settings.output_gain_db
+                            new_out_db = preview_settings.get("output_gain_db", old_out_db)
+                            old_gain_ratio = float(10.0 ** ((old_out_db - new_out_db) / 20.0))
+                            self._pre_preview_settings = pre_preview
+                            self.settings.__dict__.update(preview_settings)
+                        self.merge_preview_session = new_session
+                        self.merge_preview_voices = spec
+                        self.merge_preview_active_index = bool(getattr(voice, "active_index", False))
+                        self._swap_old_voice = (old, old_gain_ratio)
+                        self._swap_fade_pending = True
+                        self._update_delay_after_swap(old, voice)
+                except Exception as error:
+                    raise EngineError("merge_failed", f"Could not preview merge: {error}") from error
+                if getattr(self, "loudness", None) is not None:
+                    self.loudness.reset()
+                if getattr(self, "output_lpf", None) is not None:
+                    self.output_lpf.reset_air_shape()
+                self.refresh_formant_shifter()
+                self.refresh_output_lpf()
+                printt(
+                    "Live merge preview: %s",
+                    ", ".join(f"{item['name']} ({item['strength']:g})" for item in spec),
+                )
+                self.status("merge_preview_started")
+                self.emit_state()
+                return {"voices": spec, "active_index": self.merge_preview_active_index}
+            del voice
+
+        # Cold start (idle, passthrough, or incompatible block multiple): start VC directly in preview mode.
+        cold_settings = self.settings.model_dict() if preview_settings is None else preview_settings
+        if self.running or self.output_stream is not None:
+            self.stop()
+        if self.file_source_active:
+            if not self.file_input_path:
+                raise EngineError("no_audio_file", "Select an audio file first.")
+            if not os.path.isfile(self.ffmpeg_path):
+                raise EngineError("ffmpeg_missing", "FFmpeg was not found.")
+        self.set_devices()
+        self.function = "vc"
+        self.status("preparing")
+        try:
+            self._pre_preview_settings = pre_preview
+            if cold_settings is not None:
+                self.settings.__dict__.update(cold_settings)
+            torch.cuda.empty_cache()
+            self.voice = self.build_preview_voice(new_session, strengths, models[0])
+            if not self._has_saved_output_lpf(models[0]):
+                self.settings.output_lpf = not getattr(self.voice, "is_antialiased", False)
+            self.merge_preview_session = new_session
+            self.merge_preview_voices = spec
+            self.merge_preview_active_index = bool(getattr(self.voice, "active_index", False))
+            self.input_channels = 1 if self.file_source_active else self.get_device_channels()
+            self.output_channels = self.get_output_channels()
+            self.prepare_inference(self.get_automatic_samplerate(causalvc_backend.SAMPLE_RATE))
+            self.status("starting_audio")
+            self.start_stream()
+        except EngineError:
+            self.stop()
+            raise
+        except Exception as error:
+            printt(traceback.format_exc())
+            self.stop()
+            raise EngineError("audio_start_failed", str(error)) from error
+        if self.stream is not None:
+            self.delay_time = self.compute_initial_delay()
+        self.refresh_denoiser()
+        self.refresh_treble_softener()
+        self.refresh_formant_shifter()
+        self.refresh_output_lpf()
+        printt(
+            "Live merge preview: %s",
+            ", ".join(f"{item['name']} ({item['strength']:g})" for item in spec),
+        )
+        self.status("merge_preview_started")
+        self.emit_state()
+        return {"voices": spec, "active_index": self.merge_preview_active_index}
+
+    def stop_merge_preview(self):
+        """Leave live merge preview and hot-swap back to the normal selected voice."""
+        if not self.merge_preview_active:
+            self.emit_state()
+            return
+        restore = getattr(self, "_pre_preview_settings", None)
+        self._clear_merge_preview(restore_settings=False)
+        if self.running and self.function == "vc":
+            model = self.models_by_name.get(self.settings.model_name)
+            if model is not None:
+                target_settings = dict(restore) if restore is not None else self.model_settings_for(model.name)
+                try:
+                    swapped = self.swap_voice(model, checkpoint=False, voice_settings=target_settings)
+                except EngineError:
+                    if restore is not None:
+                        self.settings.__dict__.update(restore)
+                    self.stop()
+                    raise
+                if not swapped:
+                    if restore is not None:
+                        self.settings.__dict__.update(restore)
+                    self.stop()
+            else:
+                if restore is not None:
+                    self.settings.__dict__.update(restore)
+                self.stop()
+        elif restore is not None:
+            self.settings.__dict__.update(restore)
+        self.status("merge_preview_stopped")
+        self.emit_state()
 
     def refresh_models(self):
         self.models = discover_models(MODELS_ROOT)
@@ -694,6 +973,13 @@ class RealtimeEngine:
         self.refresh_models()
         self.normalize_settings()
         self.migrate_voice_settings()
+        if self.merge_preview_active:
+            preview_names = [item["name"] for item in (self.merge_preview_voices or ())]
+            if any(name not in self.models_by_name for name in preview_names):
+                self.stop_merge_preview()
+                return
+            self.emit_state()
+            return
         if self.settings.model_name != previous and self.running:
             self.stop()
             self.status("settings_changed")
@@ -745,7 +1031,7 @@ class RealtimeEngine:
         model = self.models_by_name.get(name)
         if model is None:
             raise EngineError("no_model", f"Unknown model: {name}")
-        if self.running and self.function == "vc" and name == self.settings.model_name:
+        if self.running and self.function == "vc" and name in self._in_use_model_names():
             raise EngineError("model_in_use", "Stop converting before deleting this model.")
         self.flush_model_settings_save(force=True)
         try:
@@ -779,7 +1065,7 @@ class RealtimeEngine:
         if group is None:
             raise EngineError("no_model", f"Unknown voice: {voice}")
         names = {entry.name for entry in group.checkpoints}
-        if self.running and self.function == "vc" and self.settings.model_name in names:
+        if self.running and self.function == "vc" and (names & self._in_use_model_names()):
             raise EngineError("model_in_use", "Stop converting before deleting this voice.")
         self.flush_model_settings_save(force=True)
         folders = {entry.path.parent for entry in group.checkpoints}
@@ -828,7 +1114,7 @@ class RealtimeEngine:
         )
         if clash is not None:
             raise EngineError("model_name_taken", f"A model named {clash} already exists.")
-        if self.running and self.function == "vc" and name == self.settings.model_name:
+        if self.running and self.function == "vc" and name in self._in_use_model_names():
             raise EngineError("model_in_use", "Stop converting before renaming this model.")
         self.flush_model_settings_save(force=True)
         try:
@@ -896,6 +1182,18 @@ class RealtimeEngine:
         if "gpu" in coerced and coerced["gpu"] not in {o["id"] for o in self.gpu_options}:
             raise EngineError("gpu_invalid", f"Unknown GPU: {coerced['gpu']}")
 
+        # Re-selecting the underlying normal voice while in merge preview exits preview back to it.
+        if (
+            "model_name" in coerced
+            and self.merge_preview_active
+            and coerced["model_name"] == self.settings.model_name
+        ):
+            self.stop_merge_preview()
+            rest = {key: value for key, value in coerced.items() if key != "model_name"}
+            if rest:
+                self.update_settings(rest)
+            return
+
         changed = {
             key: value
             for key, value in coerced.items()
@@ -906,13 +1204,18 @@ class RealtimeEngine:
             return
         if "block_time" in changed:  # chosen now, so no raise from an earlier start applies
             self.requested_block_time = None
+        was_merge_preview = self.merge_preview_active
         previous_model = self.settings.model_name
         previous_model_settings = self.settings.model_dict()
         # Another checkpoint of the same voice keeps the voice's settings; switching to another voice
         # loads that voice's saved settings.  Either way, a running stream hot-swaps in the background
         # while the old voice keeps converting, then hands off cleanly on the next block.
-        checkpoint_switch = "model_name" in changed and self.voice_group(previous_model) is not None \
+        checkpoint_switch = (
+            "model_name" in changed
+            and not was_merge_preview
+            and self.voice_group(previous_model) is not None
             and self.voice_group(previous_model) is self.voice_group(changed["model_name"])
+        )
         hot_swap = "model_name" in changed and self.running and hasattr(self, "voice") and not any(
             key in RESTART_SETTING_KEYS for key in changed if key != "model_name")
         if "model_name" in changed:
@@ -944,17 +1247,21 @@ class RealtimeEngine:
                     self.settings.__dict__.update(previous_model_settings)
                 self.emit_state()
                 raise
+            if was_merge_preview:
+                self._clear_merge_preview(restore_settings=False)
             if not hot_swap:
                 # Incompatible block multiple (e.g. 50 Hz voice on 10 ms stream): fall back to restart.
                 self.settings.model_name = changed["model_name"]
                 if next_voice_settings is not None:
                     self.settings.__dict__.update(next_voice_settings)
         else:
+            if "model_name" in changed and was_merge_preview:
+                self._clear_merge_preview(restore_settings=False)
             for key, value in changed.items():
                 setattr(self.settings, key, value)
             if next_voice_settings is not None:
                 self.settings.__dict__.update(next_voice_settings)
-            elif any(key in MODEL_SETTING_KEYS for key in changed):
+            elif any(key in MODEL_SETTING_KEYS for key in changed) and not self.merge_preview_active:
                 self.schedule_model_settings_save()
         if "model_name" in changed:
             self.remember_checkpoint(changed["model_name"])
@@ -1036,6 +1343,8 @@ class RealtimeEngine:
             self.emit_state()
 
     def schedule_model_settings_save(self):
+        if self.merge_preview_active:
+            return
         if self.settings.model_name not in self.models_by_name:
             return
         self.pending_model_settings_name = self.settings.model_name
@@ -1396,6 +1705,21 @@ class RealtimeEngine:
         """Held by the audio thread for each block, and while a new voice takes over."""
         return self.__dict__.setdefault("_voice_lock", threading.Lock())
 
+    def _update_delay_after_swap(self, old, voice):
+        if self.function != "vc":
+            return
+        self.delay_time += voice.delay_seconds - old.delay_seconds
+        with self.__dict__.setdefault("denoise_lock", threading.RLock()):
+            active = getattr(self, "active_denoiser", None)
+            delay = getattr(self, "active_denoise_delay", 0.0)
+            prev_reported = getattr(self, "active_denoise_reported_delay", 0.0)
+            hold = self.parallel_hold(delay, voice) if active is not None else None
+            reported = delay if hold is None else hold / self.samplerate
+            self.delay_time += reported - prev_reported
+            self.parallel_denoise_active = hold is not None
+            self.raw_hold = hold or 0
+            self.active_denoise_reported_delay = reported
+
     def swap_voice(self, model, *, checkpoint=True, voice_settings=None):
         """Switch a running stream to another voice or checkpoint while the old one keeps converting.
 
@@ -1430,18 +1754,7 @@ class RealtimeEngine:
                     self.settings.__dict__.update(voice_settings)
                 self._swap_old_voice = (old, old_gain_ratio)
                 self._swap_fade_pending = True
-                if self.function == "vc":
-                    self.delay_time += voice.delay_seconds - old.delay_seconds
-                    with self.__dict__.setdefault("denoise_lock", threading.RLock()):
-                        active = getattr(self, "active_denoiser", None)
-                        delay = getattr(self, "active_denoise_delay", 0.0)
-                        prev_reported = getattr(self, "active_denoise_reported_delay", 0.0)
-                        hold = self.parallel_hold(delay, voice) if active is not None else None
-                        reported = delay if hold is None else hold / self.samplerate
-                        self.delay_time += reported - prev_reported
-                        self.parallel_denoise_active = hold is not None
-                        self.raw_hold = hold or 0
-                        self.active_denoise_reported_delay = reported
+                self._update_delay_after_swap(old, voice)
         except Exception as error:
             raise EngineError(
                 "model_load_failed", f"Could not load {model.model_path.name}: {error}", model=model.name
@@ -2035,6 +2348,7 @@ class RealtimeEngine:
         self.latest_input_meter = 0.0
         self.latest_output_meter = 0.0
         self.latest_monitor_meter = 0.0
+        self._clear_merge_preview(restore_settings=True)
         gc.unfreeze()  # frozen objects are never collected; start_stream freezes afresh
         if was_running:
             self.status(

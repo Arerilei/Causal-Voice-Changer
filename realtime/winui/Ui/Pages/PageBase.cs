@@ -13,6 +13,8 @@ public interface IHost
     EngineState? State { get; }
     Meters Meters { get; }
     long? Send(string cmd, JsonObject? args = null);
+    /// Send a command; the task ends once the engine has answered (at once when not connected).
+    Task SendAsync(string cmd, JsonObject? args = null);
     void SendSetting(string key, JsonNode? value);
     /// Send one setting; the task ends once the engine has answered (at once when not connected).
     Task SendSettingAsync(string key, JsonNode? value);

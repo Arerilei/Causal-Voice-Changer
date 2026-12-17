@@ -62,7 +62,9 @@ translate by `code`.
 | `reload_models` | | `null` |
 | `import_model` | `{"paths": ["/abs/Voice-10000s.cvc", …]}` | `{"models": ["Voice-10000s"]}`; copies each `.cvc` into its voice's folder, `models/<voice>/<name>.cvc` (`Voice-10000s` goes into `Voice/`; an older `.causalvc.json` description is packed into one) and selects the first. A `.cvc` placed in `models/` or one folder down by hand is a voice as it is, listed on startup and `reload_models` |
 | `download_hushwire` | — | `null`; records that the user accepted Amazon's download notice (the client shows it first; `hushwire-notice-body`) and fetches Hushwire's model in the background into Hushwire's own folder (`~/.local/share/Hushwire/models`, `%APPDATA%\Hushwire\models`), shared with the Hushwire plugin. Ends with status `hushwire_downloaded` or error `hushwire_download_failed` |
-| `merge_models` | `{"voices": [{"name": "Kira-1000s", "strength": 60}, {"name": "Noor", "strength": 40}], "name": "Kira-Noor"}` | `{"name": …}`; writes a new voice, `models/<voice>/<name>.cvc`, whose decoder weights are the strength-weighted average of the voices' (strengths are shares; zero leaves a voice out), with the first voice's settings, and selects it. Refused with `merge_incompatible` unless every voice has the same `merge_family` (see `models`), `merge_failed` for fewer than two distinct voices |
+| `merge_models` | `{"voices": [{"name": "Kira-1000s", "strength": 60}, {"name": "Noor", "strength": 40}], "name": "Kira-Noor"}` | `{"name": …}`; writes a new voice, `models/<voice>/<name>.cvc`, whose decoder weights are the strength-weighted average of the voices' (strengths are shares; zero leaves a voice out), with the first voice's settings (or the live preview's settings while previewing), and selects it. Refused with `merge_incompatible` unless every voice has the same `merge_family` (see `models`), `merge_failed` for fewer than two distinct voices |
+| `merge_preview` | `{"voices": [{"name": "Kira-1000s", "strength": 60}, {"name": "Noor", "strength": 40}]}` | `{"voices": […], "active_index": bool}`; auditions the blend live without writing a `.cvc`. Strengths may be `0` (as long as at least one is above zero) for A/B sweeps. When the same set of voices is already being previewed, updates the live decoder weights, tone reference, and index in place without re-capturing the CUDA graph; otherwise loads the voices and hot-swaps (or starts conversion) into the preview |
+| `stop_merge_preview` | | `null`; leaves live merge preview and hot-swaps back to the normal selected voice (restoring its settings) |
 | `export_model` | `{"name": "Voice", "path": "/abs/Voice.cvc"}` | `{"path": …}`; writes the voice with its current settings as one `.cvc` file (`.cvc` is appended if missing) |
 | `delete_model` | `{"name": "Voice"}` | `null`; moves the voice (its `.cvc`, or an older voice's folder) to the desktop Trash, removing its voice's folder once that is empty, (`gio trash` on Linux, the Recycle Bin on Windows; recoverable) and selects another model if it was selected. Refused with `model_in_use` while converting with it |
 | `delete_voice` | `{"voice": "Kira"}` | `null`; moves a voice and all its checkpoints to the desktop Trash (its folder in one piece when that holds nothing else, otherwise each checkpoint) and forgets its settings; another model is selected if one of them was. Refused with `model_in_use` while converting with any of them |
@@ -170,6 +172,7 @@ Front ends can re-render entirely from the latest state.
   "delay_ms": null,                    // estimated end-to-end delay while running
   "recording": false,
   "file": {"path": null, "duration": null, "playing": false},
+  "merge_preview": null,               // {"voices": [{"name": "…", "strength": 60.0}, …], "has_index": true, "active_index": true} while live-previewing a merge
   "ffmpeg": true,
   "rnnoise": true,                    // input noise reduction (RNNoise) is installed
   "hushwire": "ready",               // Hushwire's model: ready, needs_download, downloading, failed, unavailable (no wasmtime)
@@ -199,7 +202,7 @@ WASAPI converts to the model's 48 kHz when the Windows mixer runs at another rat
 | `log` | `{"text": "…"}`: engine stdout/stderr as it is written |
 | `update` | [Update](#updates), after every change |
 
-Status codes: `importing_model`, `model_imported` (`names`), `model_exported` (`name`, `path`), `merging_models`, `model_merged` (`name`), `hushwire_downloaded`, `model_deleted` (`name`), `voice_deleted` (`voice`, `count`), `model_renamed` (`name`, `new_name`), `preparing`, `loading_model`, `checkpoint_switched` (`name`), `preparing_inference`,
+Status codes: `importing_model`, `model_imported` (`names`), `model_exported` (`name`, `path`), `merging_models`, `model_merged` (`name`), `merge_preview_started`, `merge_preview_stopped`, `hushwire_downloaded`, `model_deleted` (`name`), `voice_deleted` (`voice`, `count`), `model_renamed` (`name`, `new_name`), `preparing`, `loading_model`, `checkpoint_switched` (`name`), `preparing_inference`,
 `block_time_raised` (`block_time`: without Fast GPU replay the device could not keep up, so the chunk was lengthened and saved),
 `starting_audio`, `conversion_started`, `passthrough_started`,
 `conversion_stopped`, `passthrough_stopped`, `settings_changed`,

@@ -315,9 +315,15 @@ fn voice_header<'a>(
         .iter()
         .filter(|model| voice_of(model).eq_ignore_ascii_case(voice))
         .collect();
+    let in_preview = |name: &str| {
+        state
+            .merge_preview
+            .as_ref()
+            .is_some_and(|p| p.voices.iter().any(|v| v.name == name))
+    };
     let in_use = checkpoints
         .iter()
-        .any(|model| converting_with == Some(model.name.as_str()));
+        .any(|model| converting_with == Some(model.name.as_str()) || in_preview(&model.name));
     let tip = if in_use {
         fl!("library-delete-voice-in-use")
     } else {
@@ -460,8 +466,12 @@ fn model_row<'a>(
         format_size(model.size_bytes),
         format_date(model.modified)
     );
-    let selected = model.name == state.settings.model_name;
-    let in_use = converting_with == Some(model.name.as_str());
+    let selected = model.name == state.settings.model_name && state.merge_preview.is_none();
+    let in_use = converting_with == Some(model.name.as_str())
+        || state
+            .merge_preview
+            .as_ref()
+            .is_some_and(|p| p.voices.iter().any(|v| v.name == model.name));
 
     let use_button: Element<_> = if selected {
         widget::button::standard(fl!("library-selected")).into()

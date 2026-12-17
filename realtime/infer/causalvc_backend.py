@@ -57,6 +57,8 @@ class CausalVC:
         vowel_smoothing=None,
         content_look_back=0.0,
         creak_repair=True,
+        merge_session=None,
+        merge_strengths=None,
     ):
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
@@ -64,26 +66,44 @@ class CausalVC:
         from causalvc.voice import load, open_part
 
         # Paths in the description are looked for beside it first, so a voice folder works wherever it is copied.
-        spec = load(model_path)
-        self.speaker = spec["speaker"]
+        if merge_session is not None:
+            spec = load(merge_session.paths[0])
+            self.speaker = "__merge_preview__"
+            decoder_src, idx_frames, idx_mask, idx_active = merge_session.initial_checkpoint(
+                merge_strengths, speaker=self.speaker
+            )
+        else:
+            spec = load(model_path)
+            self.speaker = spec["speaker"]
+            decoder_src = spec["decoder"]
+            idx_frames = idx_mask = None
+            idx_active = True
         if spec["runtime"] == "classic":  # the original runtime, which recomputes its whole window every block
             from causalvc.stream import StreamingVC
 
-            self.vc = StreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"])
+            self.vc = StreamingVC(decoder_src, spec["pitch"], str(device), spec["encoder"])
         else:  # the cached runtime: same model, computes only what is new each block
             from causalvc.fast import streaming
 
             # cuda_graphs: replay each block's recorded kernels instead of launching them one by one.
-            self.vc = streaming(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=cuda_graphs)
+            self.vc = streaming(decoder_src, spec["pitch"], str(device), spec["encoder"], graphs=cuda_graphs)
         if self.speaker not in self.vc.speakers:
             raise ValueError(f"{self.speaker} is not a voice of {spec['decoder']}")
         self.block_multiple = BLOCK_MULTIPLE if getattr(self.vc, "hop100", True) else BLOCK_MULTIPLE_50HZ
         self.delay_seconds = getattr(self.vc, "delay", DELAY) / 100.0
         self.parallel_clean_shift = int(getattr(self.vc, "clean_shift", 0))
         # The voice's index (content frames of its own audio), when its file carries one.
-        self.has_index = bool(spec.get("index"))
-        if self.has_index:
-            self.vc.set_index(torch.load(open_part(spec["index"]), map_location="cpu")["frames"])
+        if merge_session is not None:
+            self.has_index = bool(merge_session.has_index)
+            self.active_index = bool(idx_active)
+            if idx_frames is not None:
+                self.vc.set_index(idx_frames, mask=idx_mask, active=idx_active)
+            merge_session.bind(self.vc)
+        else:
+            self.has_index = bool(spec.get("index"))
+            self.active_index = self.has_index
+            if self.has_index:
+                self.vc.set_index(torch.load(open_part(spec["index"]), map_location="cpu")["frames"])
         self.key = float(key)
         self.is_antialiased = bool(getattr(getattr(self.vc, "dec", None), "antialias", False))
         # v4.5 voices: a tighter filter on the 6 -> 24 kHz upsampler, so a high voice's lowest harmonics don't mirror
@@ -211,3 +231,8 @@ class CausalVC:
         """Transfer live encoder/pitch/tone/input history from ``other`` during a hot-swap."""
         if hasattr(self.vc, "copy_frontend_state") and hasattr(other, "vc"):
             self.vc.copy_frontend_state(other.vc)
+
+    def apply_merge_staged(self, merge_session, staged_info):
+        """Commit staged live-merge weights, tone_ref, and index in place (call under audio lock)."""
+        self.active_index = bool(merge_session.commit(self.vc, staged_info))
+        return self.active_index
