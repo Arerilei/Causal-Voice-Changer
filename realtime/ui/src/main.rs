@@ -5,6 +5,7 @@ mod drop;
 mod engine;
 mod i18n;
 mod library;
+mod meter;
 mod pages;
 mod pitch_curve;
 mod update;

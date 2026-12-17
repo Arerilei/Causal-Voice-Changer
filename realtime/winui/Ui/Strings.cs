@@ -11,7 +11,7 @@ static class S
     public const string DropTitle = "Drop to add voices";
     // Windows only: what Explorer hands over for a file inside a .zip, or from a browser or chat app.
     public const string DropNotAFile = "That isn't a file on disk yet. Extract or save the .cvc to a folder first (it may be inside a .zip), then drop it from there, or use Add voice in the Library.";
-    public const string DropDetail = "Each .cvc file becomes a voice. These are written when a voice is built, and by Export in the library.";
+    public const string DropDetail = "Drop .cvc voice files to add them to your library.";
     public static string ModelImported(string names) => $"Added model: {names}";
 
     // Typed values
@@ -38,10 +38,10 @@ static class S
     public const string SectionModels = "Models";
     public const string Model = "Model";
     public const string LibraryAdd = "Add voice…";
-    public const string ModelsEmpty = "No voices yet. Build one with the training window, or add a voice's .cvc file with Add voice in the Library or by dragging it onto this window.";
+    public const string ModelsEmpty = "No voices yet. Train one in CausalVC Trainer, click Add voice in the Library, or drop a .cvc file here.";
     public static string ModelFiles(string model) => $"Voice file: {model}";
     public const string Checkpoint = "Checkpoint";
-    public const string CheckpointDescription = "Saved while the voice trained; all of them share the voice's settings";
+    public const string CheckpointDescription = "Saved during training; all checkpoints share this voice's settings.";
     public static string CheckpointStep(long step) => $"{step} steps";
     public static string CheckpointNewest(string label) => $"{label} (newest)";
     public const string Reload = "Reload";
@@ -49,7 +49,7 @@ static class S
     public const string Pitch = "Pitch (semitones)";
     public const string PitchDetail = "How far to shift your voice: +12 is one octave up.";
     public const string FormantShift = "Formant (semitones)";
-    public const string FormantShiftDetail = "Shifts the vocal-tract resonance of the output without changing pitch: higher sounds brighter or smaller, lower sounds deeper or fuller. 0 is off (adds 5 ms delay when active).";
+    public const string FormantShiftDetail = "Shifts voice tone/resonance without changing pitch—higher sounds brighter, lower sounds deeper. Adds 5 ms delay when active.";
     public const string PitchAdvanced = "Pitch shaping";
     public static string PitchAdvancedDetail(string curve, string floor, string ceiling) => $"Curve: {curve} · floor: {floor} · ceiling: {ceiling}";
     public const string PitchAdvancedShow = "Show";
@@ -60,7 +60,7 @@ static class S
     public const string PitchCurveF2m = "F2M";
     public const string PitchCurveCustom = "Custom";
     public const string PitchCurveStrength = "Expressiveness";
-    public const string PitchCurveStrengthDetail = "How strongly the curve expands (M2F) or flattens (F2M) your pitch phrasing around your baseline.";
+    public const string PitchCurveStrengthDetail = "How strongly the curve shapes pitch expression around your baseline.";
     public const string PitchCurveMild = "Mild";
     public const string PitchCurveMedium = "Medium";
     public const string PitchCurveStrong = "Strong";
@@ -76,26 +76,26 @@ static class S
     public static string PitchBaselineLearning(int seconds) => $"Listening… {seconds} s";
     public const string PitchBaselineStartHint = "Start converting to learn your baseline pitch";
     public const string OutputLpf = "High-end reshaping";
-    public const string OutputLpfDetail = "Replaces the high-end harmonics with shaped noise to reduce aliasing. On by default for voices built on v4 or older; voices built on v4.5 don't need it";
+    public const string OutputLpfDetail = "Replaces high-end harmonics with shaped noise to reduce aliasing. On by default for v4 or older voices; v4.5 voices don't need it.";
     public const string VowelSmoothing = "Vowel smoothing";
-    public const string VowelSmoothingDetail = "Steadies held vowels (most noticeable on \"ee\" sounds) without softening consonants or adding delay";
+    public const string VowelSmoothingDetail = "Steadies held vowels (most noticeable on \"ee\" sounds) without softening consonants or adding delay.";
     public const string CreakRepair = "Creak repair";
-    public const string CreakRepairDetail = "Keeps the voice going through creak and vocal fry instead of letting it break up. Adds no delay";
+    public const string CreakRepairDetail = "Keeps the voice steady through creak and vocal fry instead of breaking up. Adds no delay.";
     public const string PitchOffset = "Pitch offset (Hz)";
     public const string PitchFloor = "Pitch floor";
-    public const string PitchFloorDetail = "Output pitch below this is cushioned upward, keeping relaxed phrase endings out of vocal fry while notes above it keep their intervals. Off by default.";
+    public const string PitchFloorDetail = "Gently lifts pitch below this Hz to reduce vocal fry. Off by default.";
     public const string PitchFloorKeep = "Below the floor";
-    public const string PitchFloorKeepDetail = "How much of the drop below the floor is kept, in semitones. 0% stops at the floor; 100% is no floor.";
+    public const string PitchFloorKeepDetail = "How much pitch drop below the floor is kept (in semitones). 0% stops at the floor; 100% is off.";
     public const string PitchCeiling = "Pitch ceiling";
-    public const string PitchCeilingDetail = "Output pitch above this is pulled down, so squeaky peaks stay in the voice's range. Below it, notes keep their intervals, so singing stays in tune. Off by default.";
+    public const string PitchCeilingDetail = "Softly limits pitch above this Hz to prevent squeaky peaks. Off by default.";
     public const string PitchCeilingKeep = "Above the ceiling";
-    public const string PitchCeilingKeepDetail = "How much of the rise above the ceiling is kept, in semitones. 0% stops at the ceiling; 100% is no ceiling.";
+    public const string PitchCeilingKeepDetail = "How much pitch rise above the ceiling is kept (in semitones). 0% stops at the ceiling; 100% is off.";
     public const string IndexRate = "Index";
-    public const string IndexRateDetail = "How much of what you say is redrawn from this voice's own recordings. Higher sounds more like the voice; too high can blur words. Off by default.";
+    public const string IndexRateDetail = "Blends in traits from this voice's training audio. Higher sounds closer to the voice, but too high can blur words. Off by default.";
     public const string IndexRateNone = "This voice has no index. Voices built from now on carry one; an older voice can be given one from its audio (python -m causalvc.index).";
-    public const string PitchOffsetDetail = "Hz added to your shifted pitch. A positive offset raises low notes more than high ones, so it narrows your range; a negative one widens it. 0 is off.";
+    public const string PitchOffsetDetail = "Hz added to your shifted pitch. Positive narrows your pitch range; negative widens it. 0 is off.";
     public const string OutputLevel = "Output level";
-    public const string OutputLevelIdle = "While converting, shows how loud you sound to others. Voice chat aims for -21 LUFS; streaming for -16 LUFS, the usual level of streamed voice, as a stereo meter like OBS's reads it.";
+    public const string OutputLevelIdle = "Measures live output loudness. Targets -21 LUFS for voice chat or -16 LUFS for streaming (OBS).";
     public const string OutputLevelListening = "Talk to measure your level.";
     public static string OutputLevelMeasuring(string lufs, string seconds) => $"{lufs} LUFS so far; measuring ({seconds} of 5 s of speech)";
     public static string OutputLevelReading(string lufs, string target, string verdict) => $"{lufs} LUFS (target {target}): {verdict}";
@@ -138,7 +138,7 @@ static class S
     public const string LibraryUse = "Use";
     public const string LibrarySelected = "Selected";
     public const string LibraryOpenFolder = "Open folder";
-    public const string LibraryExport = "Export as one .cvc file, to share";
+    public const string LibraryExport = "Export .cvc";
     public const string VoiceFileType = "CausalVC voice";
     public static string StatusModelExported(string name, string path) => $"Exported {name} to {path}";
     // Windows: the Recycle Bin rather than the Trash.
@@ -159,20 +159,20 @@ static class S
     public const string ErrorModelInUse = "Stop converting before deleting this model.";
     public static string ErrorDeleteFailed(string detail) => $"Could not move the model to the Recycle Bin: {detail}";
     public static string LibraryAttentionTitle(int count) => count == 1 ? "A voice could be improved" : $"{count} voices could be improved";
-    public static string LibraryAttentionUpdates(int count) => count == 1 ? "One can take a quick update (about a minute)." : $"{count} can take a quick update (about a minute).";
-    public static string LibraryAttentionRebuilds(int count) => count == 1 ? "One would gain from a rebuild." : $"{count} would gain from a rebuild.";
-    public const string LibraryAttentionBody = "Look for the badge next to each voice below to see what it would bring.";
+    public static string LibraryAttentionUpdates(int count) => count == 1 ? "1 voice has a quick update (~1 min)." : $"{count} voices have a quick update (~1 min).";
+    public static string LibraryAttentionRebuilds(int count) => count == 1 ? "1 voice can be rebuilt for better quality." : $"{count} voices can be rebuilt for better quality.";
+    public const string LibraryAttentionBody = "Click a voice's badge below for details.";
     public const string LibraryAttentionDismiss = "Dismiss";
     public const string LibraryUpdateBadge = "Update available";
     public const string LibraryRebuildBadge = "Rebuild recommended";
-    public const string LibraryUpgradeTip = "See what an update or a rebuild would bring this voice";
+    public const string LibraryUpgradeTip = "See available improvements";
     public const string LibraryUpdating = "Updating…";
     public static string UpgradeTitle(string voice) => $"Improvements for {voice}";
-    public const string UpgradeUpdateHeading = "Quick update (about a minute, no training)";
-    public const string UpgradeRebuildHeading = "A rebuild would bring";
-    public const string UpgradeRebuildHow = "Rebuild this voice in the trainer from its recordings. The current voice stays until you replace it.";
+    public const string UpgradeUpdateHeading = "Quick update (~1 min, no training)";
+    public const string UpgradeRebuildHeading = "Rebuild for";
+    public const string UpgradeRebuildHow = "Rebuild this voice in the trainer from its recordings. Your current voice stays intact until replaced.";
     public const string UpgradeUntracked = "This voice was built before the app kept track of builds.";
-    public const string UpgradeEstimate = "This voice's recordings aren't on this computer, so its brightness will be estimated from the voice itself. That's close, but if you have its recordings, using them is closer still.";
+    public const string UpgradeEstimate = "Original recordings weren't found, so brightness will be estimated from the model. Select the recordings for a closer match if you have them.";
     public const string UpgradeInUse = "Stop converting with this voice to update it.";
     public const string UpgradeUpdateNow = "Update now";
     public const string UpgradeUseRecordings = "Use recordings instead…";
@@ -189,8 +189,8 @@ static class S
     public static string ErrorRenameFailed(string detail) => $"Could not rename the model: {detail}";
 
     // Merge page
-    public const string MergeIntro = "Blend voices into a new one. Each voice's strength sets its share of the result; the new voice appears in the library with the first voice's pitch and gain settings.";
-    public const string MergeNotEnough = "There are fewer than two voices that can be merged. Voices built in the training window can be merged with each other.";
+    public const string MergeIntro = "Blend two or more voices into a new one. Sliders control each voice's weight; pitch and gain are copied from Voice 1.";
+    public const string MergeNotEnough = "You need at least two compatible trained voices to merge.";
     public const string MergeVoices = "Voices";
     public static string MergeSlot(int number) => $"Voice {number}";
     public const string MergeSlotEmpty = "Choose a voice";
@@ -230,7 +230,7 @@ static class S
     public const string MonitorDeviceDetail = "An optional second output so you can hear yourself, such as your headphones.";
     public const string MonitorDisabled = "Disabled";
     public const string MonitorListen = "Listen on the monitor";
-    public const string MonitorListenDetail = "Hear yourself on the monitor device. Turning it off mutes the monitor at once, without stopping the voice changer; others still hear you.";
+    public const string MonitorListenDetail = "Hear yourself on the monitor device. Muting takes effect immediately without affecting what others hear.";
     public const string MonitorListenNoDevice = "Choose a monitor device above to hear yourself.";
     public const string MonitorMuted = "Monitor muted";
     public const string MonitorListening = "Monitor on";
@@ -281,15 +281,15 @@ static class S
     // Performance page
     public const string SectionBuffering = "Buffering";
     public const string Chunk = "Block size";
-    public const string ChunkDetail = "How much audio is converted at a time, in steps of 10 ms. Total delay is the model's fixed 50 ms plus one block; shorter blocks lower the delay but can stutter if the GPU can't keep up (watch Inference in the bottom bar). Changing it restarts conversion.";
+    public const string ChunkDetail = "Audio processed per block (10 ms steps). Total delay is 50 ms + one block; lower values reduce latency but need a faster GPU. Restarts conversion.";
     public const string SectionInference = "Inference";
     public const string Gpu = "GPU";
     public const string GpuDetail = "The graphics card that runs the model. Changing it restarts conversion.";
     public const string CudaGraphs = "Fast GPU replay";
-    public const string CudaGraphsDetail = "Records the model's GPU work once and replays it for every block: about twice as fast and much steadier, so short blocks drop out less. Turn off if conversion sounds wrong or fails to start on your graphics card. Changing it restarts conversion.";
+    public const string CudaGraphsDetail = "Caches GPU work for ~2× faster, steadier inference. Turn off if audio glitches or fails to start. Restarts conversion.";
     public const string GpuAutomatic = "Automatic (recommended)";
     public const string SoftenTreble = "Soften sudden treble";
-    public const string SoftenTrebleDetail = "Smooths the brief click some voices make when their treble switches on mid-word, as when an “m” opens into an “o”. Acts only on those moments (about 3% of speech). Adds 5 ms of delay.";
+    public const string SoftenTrebleDetail = "Reduces brief mid-word treble clicks on some voices. Adds 5 ms delay.";
     public const string SectionCleanup = "Sound cleanup";
     public const string InputDenoise = "Input noise reduction";
     public const string InputDenoiseDetail = "Removes background noise like keyboards, fans and traffic from your mic before conversion.";
@@ -343,7 +343,7 @@ static class S
     public const string MeterOut = "Out";
     public const string MeterMon = "Mon";
     public static string Latency(string value) => $"Latency: {value} ms";
-    public const string LatencyDetail = "Delay from your mic to the output: block and device buffers, plus the audio queued right now. If it jumps, the engine fell behind for a moment; it catches up during your next pause. The real end-to-end delay is still somewhat higher.";
+    public const string LatencyDetail = "Estimated mic-to-output delay (buffers + queue). Spikes mean the engine briefly fell behind and will catch up on your next pause.";
     public static string Inference(string value) => $"Inference: {value} ms";
     public const string InferenceDetail = "Time to convert each block. It must stay well below the block size, or the audio stutters.";
 

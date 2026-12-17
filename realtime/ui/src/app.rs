@@ -400,6 +400,8 @@ pub enum Message {
     DismissUpgrade(String),
     /// The Library's banner was dismissed: the voices it names stop calling for attention (they keep their badges).
     AcknowledgeUpgrades,
+    /// Periodic animation tick for ballistic meter decay and live control-bar glow.
+    AnimTick,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -415,6 +417,7 @@ pub struct App {
     pub connection: Connection,
     pub state: Option<State>,
     pub meters: Meters,
+    pub meter_bank: crate::meter::MeterBank,
     pub log: String,
     pub status: String,
     /// Slider being dragged; its local value wins over incoming state.
@@ -538,6 +541,7 @@ impl cosmic::Application for App {
             connection: Connection::Connecting,
             state: None,
             meters: Meters::default(),
+            meter_bank: crate::meter::MeterBank::default(),
             log: String::new(),
             status: String::new(),
             dragging: None,
@@ -618,7 +622,7 @@ impl cosmic::Application for App {
     fn subscription(&self) -> Subscription<Message> {
         use cosmic::iced::keyboard::{self, Key, key::Named};
         use cosmic::iced::{Event, event};
-        Subscription::batch([
+        let mut subs = vec![
             Subscription::run(engine::connection).map(Message::Engine),
             // Every Escape press, also ones a text field already handled.
             event::listen_with(|event, _status, _window| match event {
@@ -628,7 +632,12 @@ impl cosmic::Application for App {
                 }) => Some(Message::EscapePressed),
                 _ => None,
             }),
-        ])
+        ];
+        let running = self.state.as_ref().is_some_and(|s| s.running);
+        if self.meter_bank.is_animating(running) {
+            subs.push(Subscription::run(anim_ticker));
+        }
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1081,6 +1090,10 @@ impl cosmic::Application for App {
             Message::AcknowledgeUpgrades => {
                 self.send("acknowledge_upgrades", json!({}));
             }
+            Message::AnimTick => {
+                let running = self.state.as_ref().is_some_and(|s| s.running);
+                self.meter_bank.step(&self.meters, running);
+            }
             Message::DismissUpgrade(voice) => {
                 self.upgrade_voice = None;
                 self.send("dismiss_upgrade", json!({"voice": voice}));
@@ -1520,6 +1533,8 @@ impl App {
             Event::Meters(meters) => {
                 let in_hz = meters.input_pitch_hz;
                 self.meters = meters;
+                let running = self.state.as_ref().is_some_and(|s| s.running);
+                self.meter_bank.step(&self.meters, running);
                 if let Some((started, samples)) = &mut self.baseline_learn {
                     if in_hz >= 50.0 && in_hz <= 500.0 {
                         samples.push(in_hz);
@@ -1875,6 +1890,21 @@ pub fn error_text(error: &ErrorInfo) -> String {
         }
         _ => error.message.clone(),
     }
+}
+
+/// 30 FPS tick stream active only while audio meters are moving or decaying.
+fn anim_ticker() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    use cosmic::iced::futures::SinkExt;
+    cosmic::iced::stream::channel(4, async |mut output| {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(33));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if output.send(Message::AnimTick).await.is_err() {
+                break;
+            }
+        }
+    })
 }
 
 #[cfg(test)]

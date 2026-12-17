@@ -68,7 +68,13 @@
 
                 <!-- The page; its bottom padding leaves room for the control bar over it. -->
                 <ContentControl x:Name="PageHost" Grid.Row="1"
-                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                    <ContentControl.ContentTransitions>
+                        <TransitionCollection>
+                            <EntranceThemeTransition FromVerticalOffset="14" FromHorizontalOffset="0" />
+                        </TransitionCollection>
+                    </ContentControl.ContentTransitions>
+                </ContentControl>
 
                 <!-- While the engine starts, or when it is unavailable. -->
                 <Grid x:Name="ConnectionView" Grid.Row="1" Visibility="Collapsed">
@@ -92,7 +98,7 @@
                 </Grid>
 
                 <Border x:Name="ControlBarHost" Grid.Row="1" Style="{StaticResource ControlBarStyle}"
-                        Margin="16,0,16,16" VerticalAlignment="Bottom" MaxWidth="1100" Visibility="Collapsed" />
+                        Padding="0" Margin="16,0,16,16" VerticalAlignment="Bottom" MaxWidth="1100" Visibility="Collapsed" />
 
                 <!-- Toasts, above the control bar. -->
                 <StackPanel x:Name="Toasts" Grid.Row="1" Spacing="8" Width="380"
