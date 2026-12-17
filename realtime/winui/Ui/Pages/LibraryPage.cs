@@ -21,6 +21,8 @@ public sealed class LibraryPage : PageBase
     /// library of hundreds of checkpoints opens at once.
     const int RowsStep = 60;
     const double LoadMoreWithin = 800;
+    /// Narrower than this, the search box can't show its text beside its icon.
+    const double SearchMinWidth = 220;
     /// Voices showing their checkpoints; null until the user opens or closes one: then only the voice in use.
     HashSet<string>? _open;
     /// The same while searching: null opens every voice the search finds; cleared by each new search.
@@ -44,24 +46,32 @@ public sealed class LibraryPage : PageBase
         {
             if (_more && Scroller.ScrollableHeight - Scroller.VerticalOffset < LoadMoreWithin) ShowMore();
         };
-        var toolbar = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 8, 0, 0) };
+        var toolbar = new Grid { ColumnSpacing = 8, RowSpacing = 8, Margin = new Thickness(0, 8, 0, 0) };
         toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (int i = 0; i < 5; i++) toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        for (int i = 0; i < 2; i++)
+        {
+            toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        }
         toolbar.Children.Add(_search);
         Grid.SetColumn(_sort, 1);
         toolbar.Children.Add(_sort);
-        var expand = Build.Button(S.LibraryExpandAll, (_, _) => SetAllOpen(true));
-        Grid.SetColumn(expand, 2);
-        toolbar.Children.Add(expand);
-        var collapse = Build.Button(S.LibraryCollapseAll, (_, _) => SetAllOpen(false));
-        Grid.SetColumn(collapse, 3);
-        toolbar.Children.Add(collapse);
-        var reload = Build.Button(S.Reload, (_, _) => Host.Send("reload_models"), "\uE72C");
-        Grid.SetColumn(reload, 4);
-        toolbar.Children.Add(reload);
-        var add = Build.Button(S.LibraryAdd, async (_, _) => await AddVoices(), "\uE710");
-        Grid.SetColumn(add, 5);
-        toolbar.Children.Add(add);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Left };
+        buttons.Children.Add(Build.Button(S.LibraryExpandAll, (_, _) => SetAllOpen(true)));
+        buttons.Children.Add(Build.Button(S.LibraryCollapseAll, (_, _) => SetAllOpen(false)));
+        buttons.Children.Add(Build.Button(S.Reload, (_, _) => Host.Send("reload_models"), "\uE72C"));
+        buttons.Children.Add(Build.Button(S.LibraryAdd, async (_, _) => await AddVoices(), "\uE710"));
+        Grid.SetColumn(buttons, 2);
+        toolbar.Children.Add(buttons);
+        // The buttons go below the search box when they would leave it too little of the line.
+        toolbar.SizeChanged += (_, args) =>
+        {
+            double left = args.NewSize.Width - _sort.ActualWidth - buttons.ActualWidth - 2 * toolbar.ColumnSpacing;
+            bool narrow = left < SearchMinWidth;
+            Grid.SetRow(buttons, narrow ? 1 : 0);
+            Grid.SetColumn(buttons, narrow ? 0 : 2);
+            Grid.SetColumnSpan(buttons, narrow ? 3 : 1);
+        };
 
         _attention.ActionButton = Build.Button(S.LibraryAttentionDismiss, (_, _) => Host.Send("acknowledge_upgrades"));
         Column.Children.Add(_attention);
