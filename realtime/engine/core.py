@@ -66,6 +66,7 @@ from engine.version import APP_TITLE, BUILD_LABEL
 from infer import causalvc_backend
 from tools.audio_fifo import AudioFrameFifo, BlockQueue, OutputSeam, enqueue_latest
 from tools.audio_thread import boost_audio_thread
+from tools.output_reserve import OutputReserve
 from tools.audio_routing import (
     ASIO_API,
     JACK_API,
@@ -115,6 +116,8 @@ RNNOISE_DELAY_SECONDS = 0.020
 #: is at least twice the recent inference time, so trimming never leaves the
 #: output at risk of running dry.
 BACKLOG_MARGIN_SECONDS = 0.010
+#: Less than this is not worth a cut (1 ms at 48 kHz).
+BACKLOG_SMALLEST_CUT = 48
 #: Post-gain peak below which a block counts as silence (-60 dBFS: safely above
 #: neural decoder silence even at +24 dB output gain, well below whispers).
 BACKLOG_SILENCE_PEAK = 1e-3
@@ -2703,9 +2706,17 @@ class RealtimeEngine:
             return
         seams = self.__dict__.setdefault("_output_seams", {})
         seam = seams.get(id(target))
+        now = time.perf_counter()
         if seam is None or seam[0] is not target:
-            seam = [target, 0.0, False]
+            fifo = isinstance(target, AudioFrameFifo) and not self.file_source_active
+            seam = [target, 0.0, False, OutputReserve(target, self.samplerate, self.block_frame) if fifo else None]
             seams[id(target)] = seam
+            ahead = seam[3].first(now) if fifo and target.available_frames == 0 else 0
+            if ahead:  # so a late chunk doesn't have to leave a gap to make room for the next one
+                self.enqueue_audio_target(target, np.zeros(ahead, dtype=np.float32))
+        reserve = seam[3]
+        if reserve is not None:
+            reserve.update(now, getattr(self, "latest_infer_time", 0) / 1000)
         silent = block.size == 0 or float(np.max(np.abs(block))) < BACKLOG_SILENCE_PEAK
         if not self.file_source_active and silent:
             infer_s = max(self.latest_infer_time / 1000, getattr(self, "recent_infer_peak_s", 0.0))
@@ -2715,7 +2726,14 @@ class RealtimeEngine:
                 # Input and output share the device's timing, so just before a block is written the queue
                 # normally holds less than one device period. Anything over a period plus the margin is a
                 # backlog from a stall: drop that much from the front of this silence (one block at most).
-                cut = min(block.shape[0], queued - int(margin * self.samplerate) - self.read_period(target))
+                # What the reserve has measured as spare goes too: usually less than that, and after a change
+                # of the device's period often most of it.
+                cut = queued - int(margin * self.samplerate) - self.read_period(target)
+                cut = min(block.shape[0], max(cut, reserve.spare() if reserve is not None else 0))
+                if cut < BACKLOG_SMALLEST_CUT:
+                    cut = 0
+                elif reserve is not None:
+                    reserve.dropped(cut)
             else:  # whole blocks: drop one only when enough stays queued to cover it
                 cut = block.shape[0] if queued >= self.block_frame + int(margin * self.samplerate) else 0
             if cut > 0:
