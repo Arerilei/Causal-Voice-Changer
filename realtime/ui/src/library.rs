@@ -213,6 +213,9 @@ pub fn row_count(app: &App, state: &State) -> usize {
         .sum()
 }
 
+/// Narrower than this, the search box can't show its text between its two icons.
+const SEARCH_MIN_WIDTH: f32 = 220.0;
+
 pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let space = cosmic::theme::spacing();
     let newest = app.library_sort == 1;
@@ -221,36 +224,41 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let converting_with =
         (state.running && state.function == "vc").then_some(state.settings.model_name.as_str());
 
-    let toolbar = widget::row::with_capacity(7)
-        .push(
-            widget::search_input(fl!("library-search"), app.library_query.as_str())
-                .on_input(Message::LibrarySearch)
-                .on_clear(Message::LibrarySearch(String::new()))
-                .width(Length::Fill),
-        )
-        .push(widget::dropdown(
+    // Wraps when the window is narrow: the buttons that don't fit go to another line, two at a time, and the
+    // search box fills what is left of its own, never less than SEARCH_MIN_WIDTH.
+    let pair = |first: Element<'a, Message>, second: Element<'a, Message>| -> Element<'a, Message> {
+        widget::row::with_children(vec![first, second]).spacing(space.space_xs).align_y(Alignment::Center).into()
+    };
+    let toolbar = widget::flex_row(vec![
+        widget::search_input(fl!("library-search"), app.library_query.as_str())
+            .on_input(Message::LibrarySearch)
+            .on_clear(Message::LibrarySearch(String::new()))
+            .width(Length::Fill)
+            .into(),
+        widget::dropdown(
             &app.library_sort_labels,
             Some(app.library_sort),
             Message::LibrarySort,
-        ))
-        .push(
-            widget::button::standard(fl!("library-expand-all")).on_press(Message::LibraryExpandAll),
         )
-        .push(
-            widget::button::standard(fl!("library-collapse-all")).on_press(Message::LibraryCollapseAll),
-        )
-        .push(
+        .into(),
+        pair(
+            widget::button::standard(fl!("library-expand-all")).on_press(Message::LibraryExpandAll).into(),
+            widget::button::standard(fl!("library-collapse-all")).on_press(Message::LibraryCollapseAll).into(),
+        ),
+        pair(
             widget::button::standard(fl!("reload"))
                 .leading_icon(widget::icon::from_name("view-refresh-symbolic"))
-                .on_press(Message::ReloadModels),
-        )
-        .push(
+                .on_press(Message::ReloadModels)
+                .into(),
             widget::button::standard(fl!("library-add"))
                 .leading_icon(widget::icon::from_name("list-add-symbolic"))
-                .on_press(Message::AddVoices),
-        )
-        .spacing(space.space_xs)
-        .align_y(Alignment::Center);
+                .on_press(Message::AddVoices)
+                .into(),
+        ),
+    ])
+    .spacing(space.space_xs)
+    .min_item_width(SEARCH_MIN_WIDTH)
+    .align_items(Alignment::Center);
 
     let mut sections: Vec<Element<'a, Message>> = attention_banner(state).into_iter().collect();
     sections.extend([
