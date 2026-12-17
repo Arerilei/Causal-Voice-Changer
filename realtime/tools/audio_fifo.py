@@ -1,6 +1,7 @@
 from collections import deque
 import queue
 import threading
+import time
 
 import numpy as np
 
@@ -15,6 +16,13 @@ class AudioFrameFifo:
         self._frames = 0
         #: Frames thrown away to stay within max_frames since the last take_dropped().
         self._dropped = 0
+        # For the reserve (tools.output_reserve), since the last take_readings():
+        self._read_at = None  # when the device last read (kept)
+        self._shortest = 0  # the fewest and most frames it read at once
+        self._longest = 0
+        self._gaps = deque(maxlen=64)  # frames missing each time the queue ran dry
+        self._short = 0  # ... the one going on now
+        self._flowing = False
         self._lock = threading.Lock()
 
     @property
@@ -41,6 +49,7 @@ class AudioFrameFifo:
         with self._lock:
             self._chunks.append(array.copy())
             self._frames += array.shape[0]
+            self._flowing = True
             if self.max_frames is not None and self._frames > self.max_frames:
                 self._discard_locked(self._frames - self.max_frames)
             return self._frames
@@ -60,6 +69,8 @@ class AudioFrameFifo:
             if exact and self._frames < frames:
                 return None, dropped
             take = min(frames, self._frames)
+            if not exact:
+                self._note_read(frames, take)
             if take <= 0:
                 return None, dropped
             parts = []
@@ -75,6 +86,27 @@ class AudioFrameFifo:
                 self._frames -= count
                 remaining -= count
         return (parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)), dropped
+
+    def _note_read(self, frames, take):
+        self._read_at = time.perf_counter()
+        self._shortest = min(self._shortest or frames, frames)
+        self._longest = max(self._longest, frames)
+        if not self._flowing:
+            return
+        if take < frames:
+            self._short += frames - take
+        elif self._short:
+            self._gaps.append(self._short)
+            self._short = 0
+
+    def take_readings(self):
+        """(frames queued, when the device last read, the fewest and the most frames it read at once since the
+        last call, [frames missing per gap since then])."""
+        with self._lock:
+            readings = self._frames, self._read_at, self._shortest, self._longest, list(self._gaps)
+            self._shortest = self._longest = 0
+            self._gaps.clear()
+        return readings
 
     def take_dropped(self):
         """Frames discarded since the last call (the reader then skips ahead in the audio)."""
