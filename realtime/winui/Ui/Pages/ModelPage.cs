@@ -28,6 +28,8 @@ public sealed class ModelPage : PageBase
     readonly SettingRow _modelRow;
     readonly ComboBox _model;
     readonly Action<IReadOnlyList<string>, int> _setModels;
+    // Live merge preview notice (shown only while previewing a merge).
+    readonly SettingsSection _previewBanner = new(S.MergePreview) { Visibility = Visibility.Collapsed };
     // The selected voice's checkpoints, shown only when it has more than one.
     readonly SettingsSection _models = new(S.SectionModels);
     readonly SettingRow _checkpointRow;
@@ -244,6 +246,13 @@ public sealed class ModelPage : PageBase
             .Add(_levelRow)
             .Add(Slider(S.MonitorGain, Num.MonitorGain));
 
+        _previewBanner.Add(new SettingRow(
+            S.MergePreviewBannerTitle,
+            S.MergePreviewBannerDetail,
+            Build.Row(
+                Build.Button(S.MergePreviewOpen, (_, _) => Host.ShowPage(PageKind.Merge)),
+                Build.CriticalButton(S.MergePreviewStop, (_, _) => Host.Send("stop_merge_preview")))));
+        Column.Children.Add(_previewBanner);
         Column.Children.Add(_models);
         Column.Children.Add(_voice);
         Column.Children.Add(levels);
@@ -366,10 +375,12 @@ public sealed class ModelPage : PageBase
         var selected = state.Models.FirstOrDefault(model => model.Name == settings.ModelName);
         _files.Text = selected is null ? "" : S.ModelFiles(selected.ModelFile);
 
+        _previewBanner.Visibility = state.MergePreview is not null ? Visibility.Visible : Visibility.Collapsed;
+        bool hasIndex = state.MergePreview is { } preview ? preview.HasIndex : (selected?.HasIndex ?? false);
         bool needsVoiceRender = false;
-        if ((selected?.HasIndex ?? false) != _hasIndex)
+        if (hasIndex != _hasIndex)
         {
-            _hasIndex = selected?.HasIndex ?? false;
+            _hasIndex = hasIndex;
             needsVoiceRender = true;
         }
         if (settings.PitchCurveMode != _curveMode)

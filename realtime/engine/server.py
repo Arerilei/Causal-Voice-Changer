@@ -342,6 +342,8 @@ class EngineServer:
             "merge_models": lambda args: {
                 "name": engine.merge_models(require(args, "voices", list), require(args, "name", str))
             },
+            "merge_preview": lambda args: engine.preview_merge(require(args, "voices", list)),
+            "stop_merge_preview": lambda args: engine.stop_merge_preview(),
             "export_model": lambda args: {
                 "path": engine.export_model(require(args, "name", str), require(args, "path", str))
             },

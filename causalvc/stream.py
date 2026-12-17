@@ -371,10 +371,10 @@ def map_f0(
 
 
 class StreamingVC:
-    def __init__(self, decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, window: float = 4.0,
+    def __init__(self, decoder: str | dict, pitch: str, device: str = "cuda:0", encoder: str | None = None, window: float = 4.0,
                  level: float | None = None):
         self.level_target = level  # None (default) leaves the input as is; a dB RMS value turns on a slow automatic gain toward it
-        ckpt = torch.load(open_part(decoder), map_location="cpu")
+        ckpt = decoder if isinstance(decoder, dict) else torch.load(open_part(decoder), map_location="cpu")
         self.device, self.speakers = device, ckpt["speakers"]
         self.enc = load_encoder(encoder_path(encoder or ckpt.get("encoder")), device)
         self.pitch = load_pitch(pitch, device)
@@ -402,7 +402,9 @@ class StreamingVC:
         self.curve_pivot = torch.tensor(120.0, device=device)
         self.curve_enabled = torch.zeros((), device=device)
         self.meter_f0 = torch.zeros(3, device=device)
-        self.index, self.rate = None, 0.0  # the voice's index (causalvc.index) and its strength
+        self.index = self.index_unit = self.index_mask = None
+        self._index_active = True
+        self.rate = 0.0  # the voice's index (causalvc.index) and its strength
         self.hidden_gate = HIDDEN_GATE if "g" in self.dec.smooth_in else 0.0  # gated hidden-frame smoothing (decoder.model.gate_hidden)
         self.reset()
 
@@ -425,10 +427,38 @@ class StreamingVC:
         vals = self.meter_f0.detach().cpu().tolist()
         return float(vals[0]), float(vals[1])
 
-    def set_index(self, frames: torch.Tensor | None) -> None:
+    def set_index(
+        self,
+        frames: torch.Tensor | None,
+        mask: torch.Tensor | None = None,
+        active: bool = True,
+    ) -> None:
         """The voice's index frames [N, C] (None: no index)."""
+        self._index_active = bool(active) if frames is not None else False
         self.index = None if frames is None else frames.to(self.device, torch.float32)
         self.index_unit = None if frames is None else torch.nn.functional.normalize(self.index, dim=-1)
+        self.index_mask = None if (frames is None or mask is None) else mask.to(self.device, torch.float32)
+
+    def update_index_in_place(
+        self,
+        frames: torch.Tensor | None,
+        frames_unit: torch.Tensor | None,
+        active_len: int,
+        active: bool = True,
+    ) -> None:
+        if self.index is None:
+            return
+        if not active or active_len <= 0 or frames is None or frames_unit is None:
+            self._index_active = False
+            return
+        with torch.no_grad():
+            self.index[:active_len].copy_(frames)
+            self.index_unit[:active_len].copy_(frames_unit)
+            if self.index_mask is not None:
+                self.index_mask[:active_len].fill_(0.0)
+                if active_len < self.index_mask.shape[0]:
+                    self.index_mask[active_len:].fill_(-1e4)
+        self._index_active = True
 
     def set_index_rate(self, rate: float) -> None:
         """How much of each content frame comes from the index (0 = none, 1 = all)."""
@@ -535,28 +565,28 @@ class StreamingVC:
             steps = self.enc.forward(wav16).float()[0]  # step t is content frame t - lookahead
         if self.hop100:
             content = steps[frames + self.enc.lookahead]
-            if self.index is not None and self.rate > 0:
+            if self.index is not None and self._index_active and self.rate > 0:
                 from causalvc.index import lookup
 
-                content = torch.lerp(content, lookup(content, self.index, self.index_unit), self.rate)
+                content = torch.lerp(content, lookup(content, self.index, self.index_unit, mask=self.index_mask), self.rate)
         else:
             idx_curr = frames // 2 + self.enc.lookahead
             if "c" in self.dec.smooth_in:
                 idx_prev = (frames // 2 - 1).clamp_min(0) + self.enc.lookahead
                 c_curr, c_prev = steps[idx_curr], steps[idx_prev]
-                if self.index is not None and self.rate > 0:
+                if self.index is not None and self._index_active and self.rate > 0:
                     from causalvc.index import lookup
 
-                    c_curr = torch.lerp(c_curr, lookup(c_curr, self.index, self.index_unit), self.rate)
-                    c_prev = torch.lerp(c_prev, lookup(c_prev, self.index, self.index_unit), self.rate)
+                    c_curr = torch.lerp(c_curr, lookup(c_curr, self.index, self.index_unit, mask=self.index_mask), self.rate)
+                    c_prev = torch.lerp(c_prev, lookup(c_prev, self.index, self.index_unit, mask=self.index_mask), self.rate)
                 even = (frames % 2 == 0)[:, None]
                 content = torch.where(even, 0.5 * (c_curr + c_prev), c_curr)
             else:
                 content = steps[idx_curr]
-                if self.index is not None and self.rate > 0:
+                if self.index is not None and self._index_active and self.rate > 0:
                     from causalvc.index import lookup
 
-                    content = torch.lerp(content, lookup(content, self.index, self.index_unit), self.rate)
+                    content = torch.lerp(content, lookup(content, self.index, self.index_unit, mask=self.index_mask), self.rate)
         sal = torch.sigmoid(self.pitch.forward(wav16).float())  # step t is pitch frame t - lookahead
         raw_f0_all, raw_v = self.pitch.decode_with_voicing(sal)
         if self.pitch_ahead:

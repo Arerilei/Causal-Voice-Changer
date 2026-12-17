@@ -336,10 +336,10 @@ def map_f0_tensor(f0: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
 
 
 class FastStreamingVC:
-    def __init__(self, decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
+    def __init__(self, decoder: str | dict, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
                  graphs: bool = False):
         assert level is None, "the automatic input gain lives in StreamingVC only"
-        ckpt = torch.load(open_part(decoder), map_location="cpu")
+        ckpt = decoder if isinstance(decoder, dict) else torch.load(open_part(decoder), map_location="cpu")
         self.device, self.speakers = device, ckpt["speakers"]
         enc_src = encoder_path(encoder or ckpt.get("encoder"))
         self.enc = load_encoder(enc_src, device)
@@ -405,7 +405,8 @@ class FastStreamingVC:
         self.curve_enabled = torch.zeros((), device=device)
         self.meter_f0 = torch.zeros(3, device=device)
         # The voice's index (causalvc.index), if it has one, and how strongly it is blended in (0-1).
-        self.index = self.index_unit = None
+        self.index = self.index_unit = self.index_mask = None
+        self._index_active = True
         self.index_rate, self.rate = torch.zeros((), device=device), 0.0
         # Gated hidden-frame smoothing (decoder.model.gate_hidden): its strength, read by a recorded graph, so the
         # app can switch it on any voice while the stream runs (0 = off, exactly as without it). Voices trained
@@ -482,20 +483,53 @@ class FastStreamingVC:
         vals = self.meter_f0.detach().cpu().tolist()
         return float(vals[0]), float(vals[1])
 
-    def set_index(self, frames: torch.Tensor | None) -> None:
+    def set_index(
+        self,
+        frames: torch.Tensor | None,
+        mask: torch.Tensor | None = None,
+        active: bool = True,
+    ) -> None:
         """The voice's index frames [N, C] (None: no index). Set before ``prepare``: a recorded graph
         either looks up in the index or does not."""
         self.graph = None
+        self._index_active = bool(active) if frames is not None else False
         if frames is None:
-            self.index = self.index_unit = None
+            self.index = self.index_unit = self.index_mask = None
+            self.index_rate.fill_(0.0)
         else:
             self.index = frames.to(self.device, torch.float32)
             self.index_unit = torch.nn.functional.normalize(self.index, dim=-1)
+            self.index_mask = None if mask is None else mask.to(self.device, torch.float32)
+            self.index_rate.fill_(self.rate if self._index_active else 0.0)
+
+    def update_index_in_place(
+        self,
+        frames: torch.Tensor | None,
+        frames_unit: torch.Tensor | None,
+        active_len: int,
+        active: bool = True,
+    ) -> None:
+        """Update an existing fixed-shape index in place (CUDA-graph safe, for live merge preview)."""
+        if self.index is None:
+            return
+        if not active or active_len <= 0 or frames is None or frames_unit is None:
+            self._index_active = False
+            self.index_rate.fill_(0.0)
+            return
+        with torch.no_grad():
+            self.index[:active_len].copy_(frames)
+            self.index_unit[:active_len].copy_(frames_unit)
+            if self.index_mask is not None:
+                self.index_mask[:active_len].fill_(0.0)
+                if active_len < self.index_mask.shape[0]:
+                    self.index_mask[active_len:].fill_(-1e4)
+        self._index_active = True
+        self.index_rate.fill_(self.rate)
 
     def set_index_rate(self, rate: float) -> None:
         """How much of each content frame comes from the index (0 = none, 1 = all)."""
         self.rate = max(0.0, min(1.0, float(rate)))
-        self.index_rate.fill_(self.rate)
+        self.index_rate.fill_(self.rate if self._index_active else 0.0)
 
     def set_hidden_gate(self, on: bool) -> None:
         """Switch gated hidden-frame smoothing (steadier held vowels) on or off; the stream carries on."""
@@ -1339,8 +1373,8 @@ class FastStreamingVC:
                 back = newest - (f + self.enc.lookahead)
                 content.append(self.steps[-1 - back] if f >= 0 and 0 <= back < len(self.steps) else zero)
             content = torch.stack(content)
-            if self.index is not None and (self.graphs or self.rate > 0):
-                content = torch.lerp(content, lookup(content, self.index, self.index_unit), self.index_rate)
+            if self.index is not None and (self.graphs or (self._index_active and self.rate > 0)):
+                content = torch.lerp(content, lookup(content, self.index, self.index_unit, mask=self.index_mask), self.index_rate)
             return content
         for step in self._encode(wav16[-(240 + 160 * m) :], m // 2):
             self.steps.append(step)
@@ -1357,8 +1391,8 @@ class FastStreamingVC:
             back = newest - (s_idx + self.enc.lookahead)  # how many steps before the newest
             c50.append(self.steps[-1 - back] if s_idx >= 0 and 0 <= back < len(self.steps) else zero)
         c50_t = torch.stack(c50)
-        if self.index is not None and (self.graphs or self.rate > 0):
-            c50_t = torch.lerp(c50_t, lookup(c50_t, self.index, self.index_unit), self.index_rate)
+        if self.index is not None and (self.graphs or (self._index_active and self.rate > 0)):
+            c50_t = torch.lerp(c50_t, lookup(c50_t, self.index, self.index_unit, mask=self.index_mask), self.index_rate)
         content = []
         for f in range(first, first + m):
             if f < 0:
@@ -1628,10 +1662,10 @@ class FastStreamingVC:
         return out
 
 
-def streaming(decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
+def streaming(decoder: str | dict, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
               graphs: bool = False):
     """The fastest runtime that handles this decoder."""
-    cfg = torch.load(open_part(decoder), map_location="cpu")["cfg"]
+    cfg = decoder["cfg"] if isinstance(decoder, dict) else torch.load(open_part(decoder), map_location="cpu")["cfg"]
     plain = (
         not cfg.get("lookahead")
         and set(cfg.get("smooth_in", "")) <= {"c", "p", "h", "g"}

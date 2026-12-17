@@ -99,10 +99,20 @@ def build(enc, audio, device, size: int = SIZE) -> bytes:
     return buffer.getvalue()
 
 
-def lookup(content: torch.Tensor, frames: torch.Tensor, frames_unit: torch.Tensor, k: int = 8) -> torch.Tensor:
-    """[T, C] -> the similarity-weighted mean of each frame's k nearest index frames."""
+def lookup(
+    content: torch.Tensor,
+    frames: torch.Tensor,
+    frames_unit: torch.Tensor,
+    k: int = 8,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """[T, C] -> the similarity-weighted mean of each frame's k nearest index frames.
+    Optional ``mask`` [N] (0 for active rows, large negative for inactive padding) keeps the
+    tensor shapes fixed for recorded CUDA graphs when a live merge preview's index shrinks."""
     sim = torch.nn.functional.normalize(content.float(), dim=-1) @ frames_unit.T
-    top, idx = sim.topk(k, dim=-1)
+    if mask is not None:
+        sim = sim + mask
+    top, idx = sim.topk(min(k, sim.shape[-1]), dim=-1)
     w = torch.softmax(top / 0.05, dim=-1)
     return (frames[idx].float() * w[..., None]).sum(1).to(content.dtype)
 

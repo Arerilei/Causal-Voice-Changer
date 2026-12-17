@@ -200,16 +200,18 @@ public sealed partial class MainWindow : Window, IHost
 
     public long? Send(string cmd, JsonObject? args = null) => _engine.Send(cmd, args);
 
-    public void SendSetting(string key, JsonNode? value) => Send("update_settings", SettingArgs(key, value));
-
-    public Task SendSettingAsync(string key, JsonNode? value)
+    public Task SendAsync(string cmd, JsonObject? args = null)
     {
-        if (Send("update_settings", SettingArgs(key, value)) is not long id) return Task.CompletedTask;
+        if (Send(cmd, args) is not long id) return Task.CompletedTask;
         // Answers are handled on this thread, so this one cannot have come yet.
         var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _answers[id] = answered;
         return answered.Task;
     }
+
+    public void SendSetting(string key, JsonNode? value) => Send("update_settings", SettingArgs(key, value));
+
+    public Task SendSettingAsync(string key, JsonNode? value) => SendAsync("update_settings", SettingArgs(key, value));
 
     static JsonObject SettingArgs(string key, JsonNode? value) =>
         new() { ["settings"] = new JsonObject { [key] = value } };

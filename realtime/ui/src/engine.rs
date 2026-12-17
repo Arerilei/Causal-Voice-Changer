@@ -51,6 +51,24 @@ pub struct State {
     /// The voice being updated in the background (update_voice), if any.
     #[serde(default)]
     pub voice_update: Option<String>,
+    /// Active live merge preview, if any.
+    #[serde(default)]
+    pub merge_preview: Option<MergePreview>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MergePreviewVoice {
+    pub name: String,
+    pub strength: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MergePreview {
+    pub voices: Vec<MergePreviewVoice>,
+    #[serde(default)]
+    pub has_index: bool,
+    #[serde(default)]
+    pub active_index: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
