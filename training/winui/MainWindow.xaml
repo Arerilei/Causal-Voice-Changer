@@ -54,7 +54,13 @@
 
                 <!-- The page; its bottom padding leaves room for the control bar over it. -->
                 <ContentControl x:Name="PageHost" Grid.Row="1"
-                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                    <ContentControl.ContentTransitions>
+                        <TransitionCollection>
+                            <EntranceThemeTransition FromVerticalOffset="14" FromHorizontalOffset="0" />
+                        </TransitionCollection>
+                    </ContentControl.ContentTransitions>
+                </ContentControl>
 
                 <!-- While the trainer starts, or when it is unavailable. -->
                 <Grid x:Name="ConnectionView" Grid.Row="1" Visibility="Collapsed">

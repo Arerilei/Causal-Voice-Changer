@@ -141,6 +141,8 @@ pub enum Message {
     DragEnd,
     ClearLog,
     CloseToast(toaster::ToastId),
+    /// Periodic tick driving the progress bar shimmer while training.
+    ShimmerTick,
 }
 
 pub struct App {
@@ -187,6 +189,8 @@ pub struct App {
     pub drop_on: Option<usize>,
     /// New releases: the trainer's update state and whether the update window is open.
     pub updates: crate::update::Updates,
+    /// Shimmer phase (0..1) for the active training progress bar.
+    pub shimmer_phase: f32,
 }
 
 impl cosmic::Application for App {
@@ -262,6 +266,7 @@ impl cosmic::Application for App {
             dragging: None,
             drop_on: None,
             updates: crate::update::Updates::default(),
+            shimmer_phase: 0.0,
         };
         let task = app.update_title();
         (app, task)
@@ -278,16 +283,18 @@ impl cosmic::Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         use cosmic::iced::{Event as WindowEvent, event, mouse};
-        let trainer = Subscription::run(trainer::connection).map(Message::Trainer);
-        if self.dragging.is_none() {
-            return trainer;
+        let mut subs = vec![Subscription::run(trainer::connection).map(Message::Trainer)];
+        if self.dragging.is_some() {
+            // The release ends a drag wherever it happens, also outside the rows.
+            subs.push(event::listen_with(|event, _status, _window| match event {
+                WindowEvent::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::DragEnd),
+                _ => None,
+            }));
         }
-        // The release ends a drag wherever it happens, also outside the rows.
-        let release = event::listen_with(|event, _status, _window| match event {
-            WindowEvent::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::DragEnd),
-            _ => None,
-        });
-        Subscription::batch([trainer, release])
+        if self.state.phase == "training" {
+            subs.push(Subscription::run(shimmer_ticker));
+        }
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -436,6 +443,9 @@ impl cosmic::Application for App {
             }
             Message::ClearLog => self.log.clear(),
             Message::CloseToast(id) => self.toasts.remove(id),
+            Message::ShimmerTick => {
+                self.shimmer_phase = (self.shimmer_phase + 0.033 / 1.8) % 1.0;
+            }
         }
         Task::none()
     }
@@ -747,6 +757,21 @@ fn pick(target: PickTarget, title: String) -> Task<Message> {
             .and_then(|response| response.url().to_file_path().ok())
             .map(|path| path.to_string_lossy().into_owned());
         Message::Picked(target, path)
+    })
+}
+
+/// 30 FPS tick stream active only while a training build is actively running.
+fn shimmer_ticker() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    use cosmic::iced::futures::SinkExt;
+    cosmic::iced::stream::channel(4, async |mut output| {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(33));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if output.send(Message::ShimmerTick).await.is_err() {
+                break;
+            }
+        }
     })
 }
 

@@ -1070,23 +1070,20 @@ pub fn control_bar<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     }
     .on_press_maybe(enabled.then_some(Message::Run(Function::Passthrough)));
 
-    let meter = |label: String, value: f32| {
-        widget::row::with_capacity(4)
+    let gate_norm = (state.settings.noise_gate_db > -60.0)
+        .then(|| ((state.settings.noise_gate_db + 60.0) / 60.0).clamp(0.0, 1.0));
+    let meter = |label: String, channel: crate::meter::MeterChannel, gate: Option<f32>| {
+        widget::row::with_capacity(2)
             .push(widget::text::caption(label).width(Length::Fixed(32.0)))
-            .push(
-                widget::progress_bar::linear::Linear::new()
-                    .progress(value)
-                    .girth(6.0)
-                    .width(Length::Fixed(METER_WIDTH)),
-            )
+            .push(crate::meter::meter_view(channel, gate, METER_WIDTH))
             .spacing(space.space_xxs)
             .align_y(Alignment::Center)
     };
-    let meters = widget::column::with_capacity(4)
-        .push(meter(fl!("meter-in"), app.meters.input))
-        .push(meter(fl!("meter-out"), app.meters.output))
-        .push(meter(fl!("meter-mon"), app.meters.monitor))
-        .spacing(2);
+    let meters = widget::column::with_capacity(3)
+        .push(meter(fl!("meter-in"), app.meter_bank.input, gate_norm))
+        .push(meter(fl!("meter-out"), app.meter_bank.output, None))
+        .push(meter(fl!("meter-mon"), app.meter_bank.monitor, None))
+        .spacing(3);
 
     let dash = || "—".to_string();
     let with_tip = |text: String, tip: String| {
@@ -1130,19 +1127,67 @@ pub fn control_bar<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     }
     .width(Length::Fixed(140.0));
 
-    widget::container(
-        widget::row::with_capacity(4)
-            .push(start)
-            .push(passthrough_button)
-            .push(widget::text::body(app.status.as_str()).width(Length::Fill))
-            .push(meters)
-            .push(stats)
-            .spacing(space.space_s)
-            .align_y(Alignment::Center),
-    )
-    .class(cosmic::theme::Container::Card)
-    .padding(space.space_s)
-    .into()
+    let row = widget::row::with_capacity(5)
+        .push(start)
+        .push(passthrough_button)
+        .push(widget::text::body(app.status.as_str()).width(Length::Fill))
+        .push(meters)
+        .push(stats)
+        .spacing(space.space_s)
+        .align_y(Alignment::Center);
+
+    let bar_content: Element<'_, Message> = if state.running {
+        let glow_level = if passthrough {
+            app.meter_bank.input.level.max(app.meter_bank.output.level)
+        } else {
+            app.meter_bank.output.level
+        };
+        widget::column::with_capacity(2)
+            .push(crate::meter::live_glow_bar(glow_level, passthrough))
+            .push(widget::container(row).padding(space.space_s))
+            .into()
+    } else {
+        widget::container(row).padding(space.space_s).into()
+    };
+
+    let card_style = if converting {
+        cosmic::theme::Container::custom(|theme| {
+            let cosmic = theme.cosmic();
+            let accent: cosmic::iced::Color = cosmic.accent_color().into();
+            let bg: cosmic::iced::Color = cosmic.bg_component_color().into();
+            cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(bg)),
+                text_color: Some(cosmic.on_bg_color().into()),
+                border: cosmic::iced::Border {
+                    color: cosmic::iced::Color { a: 0.60, ..accent },
+                    width: 1.5,
+                    radius: cosmic.corner_radii.radius_s.into(),
+                },
+                ..Default::default()
+            }
+        })
+    } else if passthrough {
+        cosmic::theme::Container::custom(|theme| {
+            let cosmic = theme.cosmic();
+            let bg: cosmic::iced::Color = cosmic.bg_component_color().into();
+            cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(bg)),
+                text_color: Some(cosmic.on_bg_color().into()),
+                border: cosmic::iced::Border {
+                    color: cosmic::iced::Color::from_rgba(0.96, 0.68, 0.15, 0.60),
+                    width: 1.5,
+                    radius: cosmic.corner_radii.radius_s.into(),
+                },
+                ..Default::default()
+            }
+        })
+    } else {
+        cosmic::theme::Container::Card
+    };
+
+    widget::container(bar_content)
+        .class(card_style)
+        .into()
 }
 
 /// Shown over the page while files are dragged onto the window.

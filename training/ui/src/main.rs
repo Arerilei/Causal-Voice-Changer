@@ -3,6 +3,7 @@
 mod app;
 mod i18n;
 mod pages;
+mod shimmer_bar;
 mod trainer;
 mod update;
 

@@ -86,6 +86,7 @@ public sealed partial class MainWindow : Window, IHost
         _pages[PageKind.About] = new AboutPage(this, _updates.Section);
         _controlBar = new ControlBar(Run, ToggleMonitor);
         ControlBarHost.Child = _controlBar;
+        _controlBar.AttachHost(ControlBarHost);
         DropTitle.Text = S.DropTitle;
         DropDetail.Text = S.DropDetail;
 
@@ -169,7 +170,8 @@ public sealed partial class MainWindow : Window, IHost
         };
         PageTitle.Text = title;
         Title = $"{title} — {S.AppTitle}";
-        PageHost.Content = _pages[_page];
+        var next = _pages[_page];
+        if (!ReferenceEquals(PageHost.Content, next)) PageHost.Content = next;
         if (State is { } state && _pages[_page] is PageBase page) page.Update(state);
         if (_page == PageKind.Log) _logPage.SetText(_log.ToString());
         ShowConnection();

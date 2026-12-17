@@ -144,13 +144,14 @@ public sealed partial class MainWindow : Window, IHost
         };
         PageTitle.Text = title;
         Title = $"{title} — {S.AppTitle}";
-        PageHost.Content = _page switch
+        UIElement next = _page switch
         {
             PageKind.Voice => _voicePage,
             PageKind.Builds => _buildsPage,
             PageKind.About => _aboutPage,
             _ => _logPage,
         };
+        if (!ReferenceEquals(PageHost.Content, next)) PageHost.Content = next;
         if (_page == PageKind.Builds) _buildsPage.Update(State);
         if (_page == PageKind.Log) _logPage.SetText(_log.ToString());
         ShowConnection();

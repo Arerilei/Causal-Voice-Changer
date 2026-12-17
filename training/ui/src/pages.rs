@@ -541,18 +541,30 @@ pub fn control_bar(app: &App) -> Element<'_, Message> {
         .leading_icon(widget::icon::from_name("list-add-symbolic"))
         .on_press(Message::Queue);
 
+    let finished = state.phase == "finished";
+    let status_heading: Element<'_, Message> = if finished {
+        widget::row::with_capacity(2)
+            .push(widget::icon::from_name("object-select-symbolic").size(16))
+            .push(widget::text::body(phase_text(state)))
+            .spacing(space.space_xxs)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        widget::text::body(phase_text(state)).into()
+    };
     let mut status = widget::column::with_capacity(3)
-        .push(widget::text::body(phase_text(state)))
+        .push(status_heading)
         .spacing(space.space_xxs)
         .width(Length::Fill);
     if let Some(progress) = state.progress.as_ref().filter(|_| state.running()) {
+        let frac = progress.step as f32 / progress.total.max(1) as f32;
         status = status
-            .push(
-                widget::progress_bar::linear::Linear::new()
-                    .progress(progress.step as f32 / progress.total.max(1) as f32)
-                    .girth(6.0)
-                    .width(Length::Fill),
-            )
+            .push(crate::shimmer_bar::view(
+                frac,
+                app.shimmer_phase,
+                state.phase == "training",
+                false,
+            ))
             .push(widget::text::caption(format!(
                 "{} · {}",
                 fl!("progress", step = progress.step, total = progress.total),
@@ -565,6 +577,8 @@ pub fn control_bar(app: &App) -> Element<'_, Message> {
             )));
     } else if state.phase == "starting" {
         status = status.push(widget::progress_bar::indeterminate_linear().girth(6.0).width(Length::Fill));
+    } else if finished {
+        status = status.push(crate::shimmer_bar::view(1.0, 0.0, false, true));
     }
 
     let resume = (!state.saved.is_empty()).then(|| {

@@ -2,7 +2,7 @@ app-title = CausalVC Realtime
 
 ## Drag and drop
 drop-title = Drop to add voices
-drop-detail = Each .cvc file becomes a voice. These are written when a voice is built, and by Export in the library.
+drop-detail = Drop .cvc voice files to add them to your library.
 model-imported = Added model: { $names }
 
 ## Typed values
@@ -27,10 +27,10 @@ engine-retrying = Retrying automatically.
 assets-missing-banner = Inference assets are missing: { $paths }. Copy the assets/ folder from the CUDA 12.8 release package into the project folder, then restart.
 section-models = Models
 model = Model
-models-empty = No voices yet. Build one with the training window, or add a voice's .cvc file with Add voice in the Library or by dragging it onto this window.
+models-empty = No voices yet. Train one in CausalVC Trainer, click Add voice in the Library, or drop a .cvc file here.
 model-files = Voice file: { $model }
 checkpoint = Checkpoint
-checkpoint-description = Saved while the voice trained; all of them share the voice's settings
+checkpoint-description = Saved during training; all checkpoints share this voice's settings.
 checkpoint-step = { $step } steps
 checkpoint-newest = { $label } (newest)
 none = None
@@ -39,7 +39,7 @@ section-voice = Voice
 pitch = Pitch (semitones)
 pitch-detail = How far to shift your voice: +12 is one octave up.
 formant-shift = Formant (semitones)
-formant-shift-detail = Shifts the vocal-tract resonance of the output without changing pitch: higher sounds brighter or smaller, lower sounds deeper or fuller. 0 is off (adds 5 ms delay when active).
+formant-shift-detail = Shifts voice tone/resonance without changing pitch—higher sounds brighter, lower sounds deeper. Adds 5 ms delay when active.
 pitch-advanced = Pitch shaping
 pitch-advanced-detail = Curve: { $curve } · floor: { $floor } · ceiling: { $ceiling }
 pitch-advanced-show = Show
@@ -50,7 +50,7 @@ pitch-curve-m2f = M2F
 pitch-curve-f2m = F2M
 pitch-curve-custom = Custom
 pitch-curve-strength = Expressiveness
-pitch-curve-strength-detail = How strongly the curve expands (M2F) or flattens (F2M) your pitch phrasing around your baseline.
+pitch-curve-strength-detail = How strongly the curve shapes pitch expression around your baseline.
 pitch-curve-mild = Mild
 pitch-curve-medium = Medium
 pitch-curve-strong = Strong
@@ -66,23 +66,23 @@ pitch-baseline-learn = Learn (5 s)
 pitch-baseline-learning = Listening… { $seconds } s
 pitch-baseline-start-hint = Start converting to learn your baseline pitch
 output-lpf = High-end reshaping
-output-lpf-detail = Replaces the high-end harmonics with shaped noise to reduce aliasing. On by default for voices built on v4 or older; voices built on v4.5 don't need it
+output-lpf-detail = Replaces high-end harmonics with shaped noise to reduce aliasing. On by default for v4 or older voices; v4.5 voices don't need it.
 vowel-smoothing = Vowel smoothing
-vowel-smoothing-detail = Steadies held vowels (most noticeable on "ee" sounds) without softening consonants or adding delay
+vowel-smoothing-detail = Steadies held vowels (most noticeable on "ee" sounds) without softening consonants or adding delay.
 creak-repair = Creak repair
-creak-repair-detail = Keeps the voice going through creak and vocal fry instead of letting it break up. Adds no delay
+creak-repair-detail = Keeps the voice steady through creak and vocal fry instead of breaking up. Adds no delay.
 pitch-offset = Pitch offset (Hz)
-pitch-offset-detail = Hz added to your shifted pitch. A positive offset raises low notes more than high ones, so it narrows your range; a negative one widens it. 0 is off.
+pitch-offset-detail = Hz added to your shifted pitch. Positive narrows your pitch range; negative widens it. 0 is off.
 pitch-floor = Pitch floor
-pitch-floor-detail = Output pitch below this is cushioned upward, keeping relaxed phrase endings out of vocal fry while notes above it keep their intervals. Off by default.
+pitch-floor-detail = Gently lifts pitch below this Hz to reduce vocal fry. Off by default.
 pitch-floor-keep = Below the floor
-pitch-floor-keep-detail = How much of the drop below the floor is kept, in semitones. 0% stops at the floor; 100% is no floor.
+pitch-floor-keep-detail = How much pitch drop below the floor is kept (in semitones). 0% stops at the floor; 100% is off.
 pitch-ceiling = Pitch ceiling
-pitch-ceiling-detail = Output pitch above this is pulled down, so squeaky peaks stay in the voice's range. Below it, notes keep their intervals, so singing stays in tune. Off by default.
+pitch-ceiling-detail = Softly limits pitch above this Hz to prevent squeaky peaks. Off by default.
 pitch-ceiling-keep = Above the ceiling
-pitch-ceiling-keep-detail = How much of the rise above the ceiling is kept, in semitones. 0% stops at the ceiling; 100% is no ceiling.
+pitch-ceiling-keep-detail = How much pitch rise above the ceiling is kept (in semitones). 0% stops at the ceiling; 100% is off.
 index-rate = Index
-index-rate-detail = How much of what you say is redrawn from this voice's own recordings. Higher sounds more like the voice; too high can blur words. Off by default.
+index-rate-detail = Blends in traits from this voice's training audio. Higher sounds closer to the voice, but too high can blur words. Off by default.
 index-rate-none = This voice has no index. Voices built from now on carry one; an older voice can be given one from its audio (python -m causalvc.index).
 pitch-match = Pitch match
 pitch-match-no-source = Model's voice: not measured. Drop clips of it here, ideally the audio it was trained on.
@@ -95,7 +95,7 @@ pitch-match-measure = Measure clips…
 pitch-match-reset-voice = Forget your measured voice and start over
 pick-pitch-clips = Choose clips of the model's voice
 output-level = Output level
-output-level-idle = While converting, shows how loud you sound to others. Voice chat aims for -21 LUFS; streaming for -16 LUFS, the usual level of streamed voice, as a stereo meter like OBS's reads it.
+output-level-idle = Measures live output loudness. Targets -21 LUFS for voice chat or -16 LUFS for streaming (OBS).
 output-level-listening = Talk to measure your level.
 output-level-measuring = { $lufs } LUFS so far; measuring ({ $seconds } of 5 s of speech)
 output-level-reading = { $lufs } LUFS (target { $target }): { $verdict }
@@ -128,7 +128,7 @@ library-index-no = no index
 library-use = Use
 library-selected = Selected
 library-open-folder = Open folder
-library-export = Export as one .cvc file, to share
+library-export = Export .cvc
 export-model-title = Export voice
 status-model-exported = Exported { $name } to { $path }
 error-export-failed = Could not export the voice: { $detail }
@@ -173,9 +173,7 @@ error-index-trained = That's the trained_ index, which RVC can't use. Pick the a
 error-index-not-index = That isn't an .index file.
 error-index-copy-failed = Could not add the index: { $detail }
 formant = Formant
-formant-detail = Shifts the voice's resonance, how big the speaker sounds, without changing pitch. Higher sounds smaller and brighter, lower sounds bigger and deeper. 0 keeps the model's own.
-index-rate = Index rate
-index-rate-detail = Pulls your voice toward the model's own recordings using its .index file. Higher can sound closer to the speaker, but also brings in their accent and quirks. 0 is off.
+formant-detail = Shifts voice tone/resonance without changing pitch—higher sounds brighter, lower sounds deeper. 0 keeps the model's default.
 protect = Consonant protection
 protect-detail = Only matters when Index rate is above 0: keeps breaths and consonants (s, t, k) closer to your own so they don't smear. Lower protects more.
 section-levels = Levels
@@ -211,7 +209,7 @@ monitor-device = Monitor device
 monitor-device-detail = An optional second output so you can hear yourself, such as your headphones.
 monitor-disabled = Disabled
 monitor-listen = Listen on the monitor
-monitor-listen-detail = Hear yourself on the monitor device. Turning it off mutes the monitor at once, without stopping the voice changer; others still hear you. For a keyboard shortcut that works in any app, copy the command and add it as a custom shortcut in your desktop's keyboard settings.
+monitor-listen-detail = Hear yourself on the monitor device. Muting takes effect immediately without affecting what others hear. Copy the command below to bind a global desktop shortcut.
 monitor-listen-no-device = Choose a monitor device above to hear yourself.
 monitor-command-copy = Copy shortcut command
 monitor-command-copied = Copied the command that turns the monitor on or off. Add it as a custom shortcut in your desktop's keyboard settings.
@@ -223,7 +221,7 @@ jack-hint = [JACK] devices give the lowest latency. Set the period with PIPEWIRE
 ## Performance page
 section-buffering = Buffering
 chunk = Block size
-chunk-detail = How much audio is converted at a time, in steps of 10 ms. Total delay is the model's fixed 50 ms plus one block; shorter blocks lower the delay but can stutter if the GPU can't keep up (watch Inference in the bottom bar). Changing it restarts conversion.
+chunk-detail = Audio processed per block (10 ms steps). Total delay is 50 ms + one block; lower values reduce latency but need a faster GPU. Restarts conversion.
 extra = Extra inference buffer
 extra-detail = How much of your recent speech the model looks back at for each block. More context gives steadier tone and pitch at a small GPU cost, with no added delay. Changing it restarts conversion.
 section-inference = Inference
@@ -240,10 +238,10 @@ volume-envelope-detail = How closely the converted voice's loudness follows your
 gpu = GPU
 gpu-detail = The graphics card that runs the model. Changing it restarts conversion.
 cuda-graphs = Fast GPU replay
-cuda-graphs-detail = Records the model's GPU work once and replays it for every block: about twice as fast and much steadier, so short blocks drop out less. Turn off if conversion sounds wrong or fails to start on your graphics card. Changing it restarts conversion.
+cuda-graphs-detail = Caches GPU work for ~2× faster, steadier inference. Turn off if audio glitches or fails to start. Restarts conversion.
 gpu-automatic = Automatic (recommended)
 soften-treble = Soften sudden treble
-soften-treble-detail = Smooths the brief click some voices make when their treble switches on mid-word, as when an “m” opens into an “o”. Acts only on those moments (about 3% of speech). Adds 5 ms of delay.
+soften-treble-detail = Reduces brief mid-word treble clicks on some voices. Adds 5 ms delay.
 matched-fade = Match level across seams
 matched-fade-detail = Keeps the level steady where one block joins the next, mostly in the highs. Takes effect right away, so you can compare it while speaking. No added delay.
 hold-context = Hold context during silence
@@ -314,7 +312,7 @@ meter-in = In
 meter-out = Out
 meter-mon = Mon
 latency = Latency: { $value } ms
-latency-detail = Delay from your mic to the output: block, crossfade and device buffers, plus the audio queued right now. If it jumps, the engine fell behind for a moment; it catches up during your next pause. The real end-to-end delay is still somewhat higher.
+latency-detail = Estimated mic-to-output delay (buffers + queue). Spikes mean the engine briefly fell behind and will catch up on your next pause.
 inference = Inference: { $value } ms
 inference-detail = Time to convert each block. It must stay well below the block size, or the audio stutters.
 
@@ -363,8 +361,8 @@ error-pitch-analysis-failed = Could not measure the clips: { $detail }
 
 # Merge page
 page-merge = Merge
-merge-intro = Blend voices into a new one. Each voice's strength sets its share of the result; the new voice appears in the library with the first voice's pitch and gain settings.
-merge-not-enough = There are fewer than two voices that can be merged. Voices built in the training window can be merged with each other.
+merge-intro = Blend two or more voices into a new one. Sliders control each voice's weight; pitch and gain are copied from Voice 1.
+merge-not-enough = You need at least two compatible trained voices to merge.
 merge-voices = Voices
 merge-slot = Voice { $number }
 merge-slot-empty = Choose a voice
@@ -421,12 +419,12 @@ update-try-again = Try again
 update-close = Close
 library-update-badge = Update available
 library-rebuild-badge = Rebuild recommended
-library-upgrade-tip = See what an update or a rebuild would bring this voice
+library-upgrade-tip = See available improvements
 library-updating = Updating…
 upgrade-title = Improvements for { $voice }
-upgrade-update-heading = Quick update (about a minute, no training)
-upgrade-rebuild-heading = A rebuild would bring
-upgrade-rebuild-how = Rebuild this voice in the trainer from its recordings. The current voice stays until you replace it.
+upgrade-update-heading = Quick update (~1 min, no training)
+upgrade-rebuild-heading = Rebuild for
+upgrade-rebuild-how = Rebuild this voice in the trainer from its recordings. Your current voice stays intact until replaced.
 upgrade-untracked = This voice was built before the app kept track of builds.
 upgrade-in-use = Stop converting with this voice to update it.
 upgrade-update-now = Update now
@@ -445,15 +443,15 @@ library-attention-title = { $count ->
    *[other] { $count } voices could be improved
 }
 library-attention-dismiss = Dismiss
-upgrade-estimate = This voice's recordings aren't on this computer, so its brightness will be estimated from the voice itself. That's close, but if you have its recordings, using them is closer still.
+upgrade-estimate = Original recordings weren't found, so brightness will be estimated from the model. Select the recordings for a closer match if you have them.
 upgrade-use-recordings = Use recordings instead…
 upgrade-pick-audio = Choose the folder with this voice's recordings
 library-attention-updates = { $count ->
-    [one] One can take a quick update (about a minute).
-   *[other] { $count } can take a quick update (about a minute).
+    [one] 1 voice has a quick update (~1 min).
+   *[other] { $count } voices have a quick update (~1 min).
 }
 library-attention-rebuilds = { $count ->
-    [one] One would gain from a rebuild.
-   *[other] { $count } would gain from a rebuild.
+    [one] 1 voice can be rebuilt for better quality.
+   *[other] { $count } voices can be rebuilt for better quality.
 }
-library-attention-body = Look for the badge next to each voice below to see what it would bring.
+library-attention-body = Click a voice's badge below for details.

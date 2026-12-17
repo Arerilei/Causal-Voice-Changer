@@ -38,14 +38,14 @@ static class S
     public const string Noise = "Ignore background sounds";
     public const string NoiseDetail = "Trains the voice to stay silent through clicks, snaps, claps and room noise. Whispers and laughs lose a little detail.";
     public const string Restart = "Start over";
-    public const string RestartDetail = "Ignore this voice name's earlier progress and train from the beginning. Applies to the next build only.";
+    public const string RestartDetail = "Ignore earlier progress for this voice and train from scratch. Applies to the next build only.";
 
-    public const string SectionHardware = "Starting point and hardware";
+    public const string SectionHardware = "Base & hardware";
     public const string Base = "Base";
     public const string BaseDetail = "The voice model training starts from. Your own bases go in the custom-base folder.";
     public const string BaseDefault = "Default";
     public const string Gpu = "GPU";
-    public const string GpuDetail = "The graphics card used to train";
+    public const string GpuDetail = "The graphics card used for training.";
     public const string GpuLoading = "Looking for GPUs…";
     public const string GpuCpu = "No GPU found, training with CPU (this will be slow)";
 
@@ -74,10 +74,10 @@ static class S
     public static string BuildsSteps(long steps) => $"{steps:N0} steps";
     public const string Remove = "Remove";
     public const string BuildNow = "Build now";
-    public const string BuildsQueueDrag = "Drag a build to change the order. Build now saves the current build and puts it first in line, to resume after.";
-    public const string CloseNote = "Closing this window terminates training and saves a checkpoint. The queue is kept, and the stopped build resumes first when you resume it.";
+    public const string BuildsQueueDrag = "Drag to reorder. Build now pauses the current build and runs this one first.";
+    public const string CloseNote = "Closing the window saves a checkpoint and keeps your queue for next time.";
     public const string BuildsSaved = "Saved from last time";
-    public const string BuildsSavedDetail = "These builds were waiting when the window closed. Nothing starts until you resume.";
+    public const string BuildsSavedDetail = "Queued builds from your last session. Click Resume queue to continue.";
     public const string ResumeQueue = "Resume queue";
     public static string ResumeQueueCount(int count) => $"Resume queue ({count})";
     public const string DiscardQueue = "Discard";
@@ -114,7 +114,7 @@ static class S
     public const string RunsFilterMissingAudio = "Missing recordings";
     public const string RunsNoMatch = "No trainings match your filter.";
     public const string RunsClearFilter = "Clear filter";
-    public const string RunsDetail = "Load a training into the form below to start or queue it, or check multiple trainings to delete them.";
+    public const string RunsDetail = "Load a previous run to resume it, or select runs to delete.";
     public const string RunSelect = "Load";
     public const string RunSelected = "Loaded";
     public const string RunNoCheckpoint = "No checkpoint yet";
